@@ -1,11 +1,24 @@
 use std::fmt;
 
-#[cfg(any(target_os = "horizon", target_os = "vita"))]
+#[cfg(feature = "pull-audio")]
+use std::sync::{Arc, Mutex};
+
+#[cfg(feature = "pull-audio")]
+use super::pull_backend::{PullAudioBackend as PlatformBackend, PullBackendSettings};
+#[cfg(all(
+    not(feature = "pull-audio"),
+    any(target_os = "horizon", target_os = "vita")
+))]
 use super::switch_backend::SwitchBackend as PlatformBackend;
 use anyhow::{Context, Result, anyhow};
 use kira::Volume;
-#[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+#[cfg(all(
+    not(feature = "pull-audio"),
+    not(any(target_os = "horizon", target_os = "vita"))
+))]
 use kira::manager::backend::DefaultBackend as PlatformBackend;
+#[cfg(feature = "pull-audio")]
+use kira::manager::backend::Renderer;
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
@@ -28,6 +41,10 @@ pub enum TrackKind {
 /// We keep one sub-track per Siglus category (BGM/SE/PCM).
 pub struct AudioHub {
     manager: Option<AudioManager<PlatformBackend>>,
+    #[cfg(feature = "pull-audio")]
+    renderer_slot: Arc<Mutex<Option<Renderer>>>,
+    #[cfg(feature = "pull-audio")]
+    sample_rate: u32,
     bgm: Option<TrackHandle>,
     se: Option<TrackHandle>,
     pcm: Option<TrackHandle>,
@@ -61,14 +78,37 @@ impl Default for AudioHub {
 
 impl AudioHub {
     pub fn new() -> Self {
-        // Replays on the virtual clock run silent: waits on a playing sound
-        // would otherwise end by the device's real playback time.
+        Self::new_with_sample_rate(48_000)
+    }
+
+    pub fn new_with_sample_rate(sample_rate: u32) -> Self {
+        #[cfg(feature = "pull-audio")]
+        let renderer_slot: Arc<Mutex<Option<Renderer>>> = Arc::new(Mutex::new(None));
+        #[cfg(feature = "pull-audio")]
+        let effective_rate = sample_rate.max(8_000);
+        #[cfg(not(feature = "pull-audio"))]
+        let _ = sample_rate;
+
+        #[cfg(feature = "pull-audio")]
+        let manager = {
+            let settings = AudioManagerSettings {
+                backend_settings: PullBackendSettings {
+                    sample_rate: effective_rate,
+                    renderer_slot: Arc::clone(&renderer_slot),
+                },
+                ..AudioManagerSettings::default()
+            };
+            AudioManager::<PlatformBackend>::new(settings).map_err(|e| anyhow!("{e}"))
+        };
+
+        #[cfg(not(feature = "pull-audio"))]
         let manager = if cfg!(feature = "virtual-clock") {
             Err(anyhow!("virtual clock: audio off"))
         } else {
             AudioManager::<PlatformBackend>::new(AudioManagerSettings::default())
                 .map_err(|e| anyhow!("{e}"))
         };
+
         match manager {
             Ok(mut manager) => {
                 let bgm = manager.add_sub_track(TrackBuilder::default()).ok();
@@ -78,6 +118,10 @@ impl AudioHub {
                 let mov = manager.add_sub_track(TrackBuilder::default()).ok();
                 Self {
                     manager: Some(manager),
+                    #[cfg(feature = "pull-audio")]
+                    renderer_slot,
+                    #[cfg(feature = "pull-audio")]
+                    sample_rate: effective_rate,
                     bgm,
                     se,
                     pcm,
@@ -99,6 +143,10 @@ impl AudioHub {
                 eprintln!("kira init failed, audio disabled: {:#}", e);
                 Self {
                     manager: None,
+                    #[cfg(feature = "pull-audio")]
+                    renderer_slot,
+                    #[cfg(feature = "pull-audio")]
+                    sample_rate: effective_rate,
                     bgm: None,
                     se: None,
                     pcm: None,
@@ -117,6 +165,16 @@ impl AudioHub {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "pull-audio")]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    #[cfg(feature = "pull-audio")]
+    pub fn pull_pcm_f32(&self, out_interleaved: &mut [f32], channels: u32) -> usize {
+        super::pull_backend::pull_renderer_f32(&self.renderer_slot, out_interleaved, channels)
     }
 
     pub fn is_enabled(&self) -> bool {

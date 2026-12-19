@@ -24,6 +24,10 @@ pub struct DirEntry {
 }
 
 impl DirEntry {
+    pub fn new(path: PathBuf, name: String, is_dir: bool) -> Self {
+        Self { path, name, is_dir }
+    }
+
     pub fn path(&self) -> PathBuf {
         self.path.clone()
     }
@@ -43,32 +47,103 @@ impl DirEntry {
 
 pub type ReadDir = std::vec::IntoIter<io::Result<DirEntry>>;
 
+/// Pluggable filesystem provider (for example Urgal VFS / Android SAF).
+pub trait GameFsProvider: Send + Sync {
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()>;
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir>;
+    fn is_file(&self, path: &Path) -> bool;
+    fn is_dir(&self, path: &Path) -> bool;
+    fn file_len(&self, path: &Path) -> io::Result<u64>;
+    fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>>;
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
+}
+
+static GLOBAL_PROVIDER: std::sync::Mutex<Option<std::sync::Arc<dyn GameFsProvider>>> =
+    std::sync::Mutex::new(None);
+
+thread_local! {
+    static SCOPED_PROVIDER: std::cell::RefCell<Option<std::sync::Arc<dyn GameFsProvider>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Set or clear a process-wide fallback [`GameFsProvider`].
+/// Scoped providers installed via [`with_provider`] take precedence on their thread.
+pub fn set_global_provider(provider: Option<std::sync::Arc<dyn GameFsProvider>>) {
+    if let Ok(mut guard) = GLOBAL_PROVIDER.lock() {
+        *guard = provider;
+    }
+}
+
+/// Execute `f` with `provider` active for all `game_fs` calls on the current thread.
+pub fn with_provider<R>(provider: std::sync::Arc<dyn GameFsProvider>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<std::sync::Arc<dyn GameFsProvider>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SCOPED_PROVIDER.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = SCOPED_PROVIDER.with(|slot| slot.borrow_mut().replace(provider));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn active_provider() -> Option<std::sync::Arc<dyn GameFsProvider>> {
+    if let Some(p) = SCOPED_PROVIDER.with(|slot| slot.borrow().clone()) {
+        return Some(p);
+    }
+    GLOBAL_PROVIDER.lock().ok().and_then(|g| g.clone())
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod imp {
     use super::*;
     use std::fs;
 
     pub fn read(path: &Path) -> io::Result<Vec<u8>> {
+        if let Some(p) = active_provider() {
+            return p.read(path);
+        }
         fs::read(path)
     }
 
     pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if let Some(p) = active_provider() {
+            return p.write(path, bytes);
+        }
         fs::write(path, bytes)
     }
 
     pub fn create_dir_all(path: &Path) -> io::Result<()> {
+        if let Some(p) = active_provider() {
+            return p.create_dir_all(path);
+        }
         fs::create_dir_all(path)
     }
 
     pub fn remove_file(path: &Path) -> io::Result<()> {
+        if let Some(p) = active_provider() {
+            return p.remove_file(path);
+        }
         fs::remove_file(path)
     }
 
     pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+        if let Some(p) = active_provider() {
+            return p.remove_dir_all(path);
+        }
         fs::remove_dir_all(path)
     }
 
     pub fn read_dir(path: &Path) -> io::Result<ReadDir> {
+        if let Some(p) = active_provider() {
+            return p.read_dir(path);
+        }
         let mut out = Vec::new();
         for entry in fs::read_dir(path)? {
             out.push(entry.map(|entry| DirEntry {
@@ -82,22 +157,37 @@ mod imp {
     }
 
     pub fn is_file(path: &Path) -> bool {
+        if let Some(p) = active_provider() {
+            return p.is_file(path);
+        }
         path.is_file()
     }
 
     pub fn is_dir(path: &Path) -> bool {
+        if let Some(p) = active_provider() {
+            return p.is_dir(path);
+        }
         path.is_dir()
     }
 
     pub fn file_len(path: &Path) -> io::Result<u64> {
+        if let Some(p) = active_provider() {
+            return p.file_len(path);
+        }
         Ok(fs::metadata(path)?.len())
     }
 
     pub fn open(path: &Path) -> io::Result<Box<dyn ReadSeek>> {
+        if let Some(p) = active_provider() {
+            return p.open(path);
+        }
         Ok(Box::new(fs::File::open(path)?))
     }
 
     pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+        if let Some(p) = active_provider() {
+            return p.canonicalize(path);
+        }
         fs::canonicalize(path)
     }
 }

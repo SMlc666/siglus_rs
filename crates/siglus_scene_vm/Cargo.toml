@@ -14,6 +14,7 @@ smb = ["dep:game-network", "game-network/smb", "siglus_assets/smb"]
 # (`platform_time::advance_virtual_clock`), for deterministic replays of the
 # VM (examples/vm_replay.rs). Never enable it in a player.
 virtual-clock = []
+pull-audio = []
 
 [dependencies]
 game-network = { path = "../game-network", optional = true, default-features = false }

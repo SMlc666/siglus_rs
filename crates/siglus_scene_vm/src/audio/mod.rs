@@ -4,6 +4,8 @@ pub mod bgm;
 pub mod engine;
 pub mod jitan;
 pub mod kira_hub;
+#[cfg(feature = "pull-audio")]
+pub mod pull_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod nwa_stream;
 pub mod sfx_engine;

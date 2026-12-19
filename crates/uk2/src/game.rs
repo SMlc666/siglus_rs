@@ -23,19 +23,17 @@ pub struct Uk2Game {
 
 impl Uk2Game {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
-        let root = root
-            .as_ref()
-            .canonicalize()
+        let root = game_fs::canonicalize(root.as_ref())
             .with_context(|| format!("invalid UK2 game root {}", root.as_ref().display()))?;
-        if !root.is_dir() {
+        if !game_fs::is_dir(&root) {
             bail!("{} is not a directory", root.display());
         }
         let mut files = BTreeMap::new();
-        for entry in std::fs::read_dir(&root)
+        for entry in game_fs::read_dir(&root)
             .with_context(|| format!("failed to list {}", root.display()))?
         {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
+            if !entry.is_file() {
                 continue;
             }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -47,7 +45,7 @@ impl Uk2Game {
             .get("UK2.CFG")
             .ok_or_else(|| anyhow::anyhow!("{} has no UK2.CFG", root.display()))?;
         let config = Uk2Config::parse_bytes(
-            &std::fs::read(cfg_path)
+            &game_fs::read(cfg_path)
                 .with_context(|| format!("failed to read {}", cfg_path.display()))?,
         )?;
         let mut archives = Vec::new();
@@ -89,7 +87,7 @@ impl Uk2Game {
 
     pub fn read(&self, engine_name: &str) -> Result<Vec<u8>> {
         if let Some(path) = self.resolve(engine_name) {
-            return std::fs::read(path)
+            return game_fs::read(path)
                 .with_context(|| format!("failed to read {}", path.display()));
         }
         let mapped = map_virtual_extension(engine_name);
@@ -108,7 +106,7 @@ impl Uk2Game {
             .files
             .get(&name.to_ascii_uppercase())
             .ok_or_else(|| anyhow::anyhow!("uk2: {} has no {name}", self.root.display()))?;
-        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
+        game_fs::read(path).with_context(|| format!("failed to read {}", path.display()))
     }
 
     /// Writes a data file (save data, entity lists) into the game directory.
@@ -119,7 +117,7 @@ impl Uk2Game {
             Some(path) => path.clone(),
             None => self.root.join(&key),
         };
-        std::fs::write(&path, bytes)
+        game_fs::write(&path, bytes)
             .with_context(|| format!("failed to write {}", path.display()))?;
         self.files.insert(key, path);
         Ok(())
@@ -145,7 +143,7 @@ impl Uk2Game {
         for (name, path) in &self.files {
             if name.ends_with(".MAP") {
                 let map = Uk2MapLayout::from_bytes(
-                    std::fs::read(path)
+                    game_fs::read(path)
                         .with_context(|| format!("failed to read {}", path.display()))?,
                 )
                 .with_context(|| format!("failed to decode UK2 MAP {}", path.display()))?;
