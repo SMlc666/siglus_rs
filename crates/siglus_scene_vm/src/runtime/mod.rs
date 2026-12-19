@@ -2350,7 +2350,7 @@ impl CommandContext {
         // Drop the old streaming BGM engine before replacing its AudioHub so
         // decoder stop commands are delivered to the old mixer.
         self.bgm = BgmEngine::new(self.project_dir.clone());
-        self.audio = AudioHub::new();
+        self.audio.reset();
         self.koe = KoeEngine::new(self.project_dir.clone());
         self.pcm = PcmEngine::new(self.project_dir.clone());
         self.se = SeEngine::new(self.project_dir.clone());

@@ -8,6 +8,10 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
+default = ["device-audio", "desktop-icon"]
+device-audio = ["kira/cpal"]
+# Only standalone desktop windows need the bundled fallback icon.
+desktop-icon = []
 nfs = ["dep:game-network", "game-network/nfs", "siglus_assets/nfs"]
 smb = ["dep:game-network", "game-network/smb", "siglus_assets/smb"]
 # Replaces the monotonic clock with one advanced by hand
@@ -17,6 +21,7 @@ virtual-clock = []
 pull-audio = []
 
 [dependencies]
+game_fs = { path = "../game_fs" }
 game-network = { path = "../game-network", optional = true, default-features = false }
 rustc-hash = "2"
 anyhow.workspace = true

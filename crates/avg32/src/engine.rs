@@ -45,6 +45,15 @@ pub struct Avg32Engine {
 
 impl Avg32Engine {
     pub fn open(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
+        Self::open_with_save_dir(root, options, None)
+    }
+
+    /// Supply the host's save directory instead of using game files or env defaults.
+    pub fn open_with_save_dir(
+        root: impl AsRef<Path>,
+        options: EngineOptions,
+        save_dir: Option<&Path>,
+    ) -> Result<Self> {
         crate::nls::set(options.nls);
         let game = Avg32Game::open(root)?;
         let clock = if options.virtual_clock {
@@ -52,7 +61,7 @@ impl Avg32Engine {
         } else {
             Clock::Real(web_time::Instant::now())
         };
-        let mut sys = System::new(game, clock, options.audio, options.persist);
+        let mut sys = System::new_with_save_dir(game, clock, options.audio, options.persist, save_dir);
         let start = sys.ini().start_seen;
         let scn = Scenario::new(&mut sys, start);
         Ok(Self {
@@ -158,6 +167,18 @@ impl Avg32Engine {
 
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.sys.mouse_move(x, y);
+    }
+
+    pub fn mouse_down(&mut self, right: bool) {
+        self.sys.mouse_down(right);
+    }
+
+    /// Deliver a complete pressed/released gesture. Legacy hosts that only
+    /// report click-on-release can still use mouse_up.
+    pub fn mouse_release_if_pressed(&mut self, right: bool) {
+        if self.sys.mouse.pressed(right) {
+            self.sys.mouse_up(right);
+        }
     }
 
     pub fn mouse_up(&mut self, right: bool) {

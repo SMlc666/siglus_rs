@@ -39,5 +39,5 @@ pollster = "0.3"
 image = { version = "0.24", default-features = false, features = ["png", "jpeg", "bmp", "dds"] }
 log = "0.4"
 env_logger = "0.11"
-kira = "0.9"
+kira = { version = "0.9", default-features = false, features = ["mp3", "ogg", "flac", "wav"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

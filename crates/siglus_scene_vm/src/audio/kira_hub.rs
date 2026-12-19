@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "pull-audio")]
-use super::pull_backend::{PullAudioBackend as PlatformBackend, PullBackendSettings};
+use super::pull_backend::{PullAudioBackend as PlatformBackend, PullAudioOutput, PullBackendSettings};
 #[cfg(all(
     not(feature = "pull-audio"),
     any(target_os = "horizon", target_os = "vita")
@@ -83,7 +83,15 @@ impl AudioHub {
 
     pub fn new_with_sample_rate(sample_rate: u32) -> Self {
         #[cfg(feature = "pull-audio")]
-        let renderer_slot: Arc<Mutex<Option<Renderer>>> = Arc::new(Mutex::new(None));
+        return Self::with_backend(sample_rate, Arc::new(Mutex::new(None)));
+        #[cfg(not(feature = "pull-audio"))]
+        Self::with_backend(sample_rate)
+    }
+
+    fn with_backend(
+        sample_rate: u32,
+        #[cfg(feature = "pull-audio")] renderer_slot: Arc<Mutex<Option<Renderer>>>,
+    ) -> Self {
         #[cfg(feature = "pull-audio")]
         let effective_rate = sample_rate.max(8_000);
         #[cfg(not(feature = "pull-audio"))]
@@ -165,6 +173,27 @@ impl AudioHub {
                 }
             }
         }
+    }
+
+    /// Rebuild all mixer tracks on scene restart, retaining the host's output
+    /// endpoint and sample rate. No callback ever needs a borrow of the VM.
+    pub fn reset(&mut self) {
+        #[cfg(feature = "pull-audio")]
+        {
+            if let Ok(mut slot) = self.renderer_slot.lock() {
+                *slot = None;
+            }
+            *self = Self::with_backend(self.sample_rate, Arc::clone(&self.renderer_slot));
+        }
+        #[cfg(not(feature = "pull-audio"))]
+        {
+            *self = Self::new();
+        }
+    }
+
+    #[cfg(feature = "pull-audio")]
+    pub fn pull_output(&self) -> PullAudioOutput {
+        PullAudioOutput(Arc::clone(&self.renderer_slot))
     }
 
     #[cfg(feature = "pull-audio")]

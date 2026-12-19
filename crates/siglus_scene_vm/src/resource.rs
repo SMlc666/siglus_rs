@@ -69,6 +69,10 @@ pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
     let Some(resolved) = resolve_windows_case_insensitive_file(path)? else {
         bail!("file not found: {}", path.display());
     };
+    if game_fs::scoped_provider_active() {
+        return Ok(game_fs::read(resolved)?);
+    }
+
     // std::fs::read preallocates from metadata().len(). fsdev currently
     // reports an invalid size through the custom Horizon std target, turning
     // even a small key.toml into a bogus OOM. Read incrementally instead.
@@ -93,6 +97,10 @@ pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
     let Some(resolved) = resolve_windows_case_insensitive_file(path)? else {
         bail!("file not found: {}", path.display());
     };
+    if game_fs::scoped_provider_active() {
+        return Ok(game_fs::read(resolved)?);
+    }
+
     match fs::read(&resolved) {
         Ok(bytes) => Ok(bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -417,6 +425,9 @@ pub(crate) fn invalidate_game_path_cache(_path: &Path) {
 }
 
 pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Option<PathBuf>> {
+    if game_fs::scoped_provider_active() {
+        return Ok(game_fs::resolve_scoped_case_insensitive(path)?);
+    }
     #[cfg(any(feature="nfs", feature="smb"))]
     if fs::is_remote(path) {
         return match fs::metadata(path) {
@@ -475,6 +486,9 @@ pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Optio
 }
 
 pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Option<PathBuf>> {
+    if game_fs::scoped_provider_active() {
+        return Ok(game_fs::resolve_scoped_case_insensitive(path)?.filter(|candidate| game_fs::is_file(candidate)));
+    }
     #[cfg(any(feature="nfs", feature="smb"))]
     if fs::is_remote(path) {
         return match fs::metadata(path) {
@@ -564,19 +578,22 @@ pub fn game_file_exists(path: &Path) -> bool {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn open_game_file(path: &Path) -> Result<fs::File> {
+pub(crate) fn open_game_file(path: &Path) -> Result<Box<dyn game_fs::ReadSeek>> {
     let Some(resolved) = resolve_windows_case_insensitive_file(path)? else {
         bail!("file not found: {}", path.display());
     };
+    if game_fs::scoped_provider_active() {
+        return Ok(game_fs::open(&resolved)?);
+    }
     match fs::File::open(&resolved) {
-        Ok(file) => Ok(file),
+        Ok(file) => Ok(Box::new(file)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             invalidate_game_path_cache(path);
             invalidate_game_path_cache(&resolved);
             let Some(re_resolved) = resolve_windows_case_insensitive_file(path)? else {
                 bail!("file not found: {}", path.display());
             };
-            Ok(fs::File::open(re_resolved)?)
+            Ok(Box::new(fs::File::open(re_resolved)?))
         }
         Err(err) => Err(err.into()),
     }
@@ -600,6 +617,9 @@ pub(crate) fn game_file_len(path: &Path) -> Result<u64> {
         let Some(resolved) = resolve_windows_case_insensitive_file(path)? else {
             bail!("file not found: {}", path.display());
         };
+        if game_fs::scoped_provider_active() {
+            return Ok(game_fs::file_len(&resolved)?);
+        }
         match fs::metadata(&resolved) {
             Ok(metadata) => Ok(metadata.len()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {

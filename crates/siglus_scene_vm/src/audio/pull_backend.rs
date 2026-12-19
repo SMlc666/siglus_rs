@@ -9,6 +9,16 @@ use std::sync::{Arc, Mutex};
 
 use kira::manager::backend::{Backend, Renderer};
 
+/// Cloneable sample output for one VM. It does not expose, borrow or drive the VM.
+#[derive(Clone)]
+pub struct PullAudioOutput(pub(crate) Arc<Mutex<Option<Renderer>>>);
+
+impl PullAudioOutput {
+    pub fn pull_f32(&self, out: &mut [f32], channels: u32) -> usize {
+        pull_renderer_f32(&self.0, out, channels)
+    }
+}
+
 pub struct PullBackendSettings {
     pub sample_rate: u32,
     pub renderer_slot: Arc<Mutex<Option<Renderer>>>,

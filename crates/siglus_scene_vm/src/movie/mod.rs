@@ -604,6 +604,7 @@ impl MovieManager {
     }
 
     pub fn prepare_omv(&mut self, file_name: &str) -> Result<MovieInfo> {
+        require_native_movie_io()?;
         let path = crate::resource::find_omv_path_with_append_dir(
             &self.project_dir,
             &self.current_append_dir,
@@ -706,6 +707,7 @@ impl MovieManager {
     }
 
     fn ensure_asset_for_path(&mut self, path: PathBuf) -> Result<(&MovieAsset, bool)> {
+        require_native_movie_io()?;
         let existed = self.cache.contains_key(&path);
         if !existed {
             let asset = decode_asset_for_path(&path)?;
@@ -730,6 +732,7 @@ impl MovieManager {
     }
 
     fn poll_asset_for_path(&mut self, path: PathBuf) -> Result<Option<(&MovieAsset, bool)>> {
+        require_native_movie_io()?;
         if self.cache.contains_key(&path) {
             let asset = self.cache.get(&path).expect("asset cached");
             return Ok(Some((asset, false)));
@@ -819,6 +822,7 @@ impl MovieManager {
     }
 
     fn resolve_mov_path_cached(&mut self, file_name: &str) -> Result<PathBuf> {
+        require_native_movie_io()?;
         let key = (self.current_append_dir.clone(), file_name.to_string());
         if let Some(path) = self.path_cache.get(&key) {
             return Ok(path.clone());
@@ -1404,6 +1408,7 @@ impl MovieManager {
     }
 
     fn ensure_preview_frame_for_path(&mut self, path: PathBuf) -> Result<Arc<RgbaImage>> {
+        require_native_movie_io()?;
         if let Some(frame) = self.preview_cache.get(&path) {
             return Ok(frame.clone());
         }
@@ -1566,11 +1571,22 @@ impl MovieManager {
     }
 }
 
+fn require_native_movie_io() -> Result<()> {
+    // These native decoders open and reopen OS files, including in worker
+    // threads. A host VFS path may never acquire that implicit disk authority.
+    anyhow::ensure!(
+        !game_fs::scoped_provider_active(),
+        "native movie streaming is unsupported through the scoped host VFS"
+    );
+    Ok(())
+}
+
 fn resolve_mov_path(
     project_dir: &Path,
     current_append_dir: &str,
     file_name: &str,
 ) -> Result<PathBuf> {
+    require_native_movie_io()?;
     let (path, _ty) =
         crate::resource::find_mov_path_with_append_dir(project_dir, current_append_dir, file_name)?;
     Ok(path)

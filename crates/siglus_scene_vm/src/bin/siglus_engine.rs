@@ -4324,7 +4324,10 @@ impl ApplicationHandler for App {
             .map(siglus_scene_vm::runtime::game_display_info::resolve_game_name_from_project_dir)
             .unwrap_or_else(|| "Siglus Engine".to_string());
         let window_attrs = WindowAttributes::default().with_title(title);
-        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        #[cfg(all(
+            feature = "desktop-icon",
+            any(target_os = "macos", target_os = "windows", target_os = "linux")
+        ))]
         let window_attrs = if let Some(project_dir) = Self::resolve_project_dir(&self.args) {
             siglus_scene_vm::desktop_icon::configure_window(window_attrs, &project_dir)
         } else {

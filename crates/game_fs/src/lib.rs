@@ -93,6 +93,57 @@ pub fn with_provider<R>(provider: std::sync::Arc<dyn GameFsProvider>, f: impl Fn
     f()
 }
 
+/// Returns true only for an explicit caller-owned scope, not the desktop
+/// default or another thread's provider.
+pub fn scoped_provider_active() -> bool {
+    SCOPED_PROVIDER.with(|slot| slot.borrow().is_some())
+}
+
+/// Resolve a path through the current scoped provider without touching OS fs.
+/// Match exact leaf names first, then a single case-insensitive spelling.
+pub fn resolve_scoped_case_insensitive(path: &Path) -> io::Result<Option<PathBuf>> {
+    let provider = SCOPED_PROVIDER.with(|slot| slot.borrow().clone())
+        .ok_or(io::ErrorKind::Unsupported)?;
+    if provider.is_file(path) || provider.is_dir(path) {
+        return Ok(Some(path.to_owned()));
+    }
+    let mut suffix = Vec::new();
+    let mut parent = path;
+    while !provider.is_dir(parent) {
+        let (Some(base), Some(name)) = (parent.parent(), parent.file_name()) else {
+            return Ok(None);
+        };
+        suffix.push(name);
+        parent = base;
+    }
+    let mut resolved = parent.to_path_buf();
+    for name in suffix.into_iter().rev() {
+        let candidate = resolved.join(name);
+        if provider.is_file(&candidate) || provider.is_dir(&candidate) {
+            resolved = candidate;
+            continue;
+        }
+        if !provider.is_dir(&resolved) {
+            return Ok(None);
+        }
+        let Some(name) = name.to_str() else { return Ok(None) };
+        let folded = name.to_lowercase();
+        let mut found = None;
+        for entry in provider.read_dir(&resolved)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(|s| s.to_lowercase() == folded) {
+                if found.is_some() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "ambiguous path spelling"));
+                }
+                found = Some(entry.path());
+            }
+        }
+        let Some(found) = found else { return Ok(None) };
+        resolved = found;
+    }
+    Ok(Some(resolved))
+}
+
 fn active_provider() -> Option<std::sync::Arc<dyn GameFsProvider>> {
     if let Some(p) = SCOPED_PROVIDER.with(|slot| slot.borrow().clone()) {
         return Some(p);

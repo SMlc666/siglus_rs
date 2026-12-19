@@ -540,6 +540,9 @@ fn resolve_scene_string_codec(
 }
 
 fn read_scene_pck_bytes(path: &Path) -> Result<Vec<u8>> {
+    if game_fs::scoped_provider_active() {
+        return game_fs::read(path).with_context(|| format!("read {}", path.display()));
+    }
     #[cfg(target_os = "horizon")]
     {
         // `std::fs::read` reserves metadata().len() up front. fsdev metadata

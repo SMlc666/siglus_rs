@@ -323,6 +323,22 @@ pub fn decode_bgm_to_playback_bytes(
         // converted); native builds decode while playing instead.
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         BgmContainer::Nwa => {
+            if game_fs::scoped_provider_active() {
+                let mut reader = open_nwa_reader(input)?;
+                let wav = reader.to_wav_bytes().context("decode NWA -> WAV")?;
+                let info = inspect_pcm_wav_bytes(&wav)
+                    .with_context(|| format!("inspect NWA-decoded WAV: {}", input.display()))?;
+                return Ok(BgmPlaybackData {
+                    container: kind,
+                    format: BgmPlaybackFormat::Wav,
+                    bytes: wav,
+                    channels: info.channels,
+                    sample_rate: info.sample_rate,
+                    total_samples: info.total_samples,
+                    description: format!("NWA:{}", input.display()),
+                    stream_path: None,
+                });
+            }
             let resolved = crate::resource::resolve_game_file(input)?
                 .with_context(|| format!("NWA not found: {}", input.display()))?;
             let reader = nwa::NwaReader::open(&resolved)
@@ -374,6 +390,15 @@ fn open_nwa_reader(input: &Path) -> Result<nwa::NwaReader> {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn open_nwa_reader(input: &Path) -> Result<nwa::NwaReader> {
+    if game_fs::scoped_provider_active() {
+        let reader = nwa::NwaReader::open_from_bytes(read_audio_container_bytes(input)?)?;
+        let header = reader.header();
+        anyhow::ensure!(
+            u64::from(header.frame_count()) * u64::from(header.channels) * 2 <= 256 * 1024 * 1024,
+            "scoped NWA exceeds the decoded audio limit"
+        );
+        return Ok(reader);
+    }
     let resolved = crate::resource::resolve_game_file(input)?
         .with_context(|| format!("NWA not found: {}", input.display()))?;
     nwa::NwaReader::open(&resolved).with_context(|| format!("open NWA: {}", resolved.display()))
@@ -437,6 +462,7 @@ pub fn decode_bgm_to_wav_bytes(
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
+                anyhow::ensure!(!game_fs::scoped_provider_active(), "native OVK path unsupported through scoped VFS");
                 let pack = ovk::OvkPack::open(input)
                     .with_context(|| format!("open OVK: {}", input.display()))?;
                 let entry_cnt = pack.entries().len();
@@ -469,6 +495,7 @@ pub fn decode_bgm_to_wav_bytes(
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
+                anyhow::ensure!(!game_fs::scoped_provider_active(), "native OWP path unsupported through scoped VFS");
                 let owp = ovk::OwpFile::open(input)
                     .with_context(|| format!("open OWP: {}", input.display()))?;
                 let wav_bytes = owp.decode_vorbis_wav().context("decode OWP -> WAV")?;
@@ -540,6 +567,7 @@ pub fn decode_ovk_entry_by_no_to_wav_bytes(
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
+        anyhow::ensure!(!game_fs::scoped_provider_active(), "native OVK path unsupported through scoped VFS");
         let pack =
             ovk::OvkPack::open(input).with_context(|| format!("open OVK: {}", input.display()))?;
         let idx = pack
@@ -590,6 +618,7 @@ pub fn extract_ogg_bytes(
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
+                anyhow::ensure!(!game_fs::scoped_provider_active(), "native OVK path unsupported through scoped VFS");
                 let pack = ovk::OvkPack::open(input)
                     .with_context(|| format!("open OVK: {}", input.display()))?;
                 let entry_cnt = pack.entries().len();
@@ -609,6 +638,7 @@ pub fn extract_ogg_bytes(
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
+                anyhow::ensure!(!game_fs::scoped_provider_active(), "native OWP path unsupported through scoped VFS");
                 let owp = ovk::OwpFile::open(input)
                     .with_context(|| format!("open OWP: {}", input.display()))?;
                 let ogg = owp.decrypt_to_vec().context("decrypt OWP -> Ogg")?;

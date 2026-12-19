@@ -88,6 +88,7 @@ pub struct Mouse {
     /// -1: none, 0: left click, 1: right click.
     click: i32,
     click_time: u64,
+    pressed: [bool; 2],
     /// Set while the engine waits for a click (`TextIconStart`); the
     /// context menu is only offered then.
     enable: bool,
@@ -102,6 +103,7 @@ impl Default for Mouse {
             y: -999,
             click: -1,
             click_time: 0,
+            pressed: [false; 2],
             enable: false,
             popup: false,
             visible: true,
@@ -110,6 +112,10 @@ impl Default for Mouse {
 }
 
 impl Mouse {
+    pub fn pressed(&self, right: bool) -> bool {
+        self.pressed[usize::from(right)]
+    }
+
     fn menu_flag(&self) -> bool {
         self.enable || self.popup
     }
@@ -357,6 +363,16 @@ pub fn detect_version(ini: &Ini, root: &std::path::Path) -> i32 {
 
 impl System {
     pub fn new(game: Avg32Game, clock: Clock, audio: bool, persist: bool) -> Self {
+        Self::new_with_save_dir(game, clock, audio, persist, None)
+    }
+
+    pub(crate) fn new_with_save_dir(
+        game: Avg32Game,
+        clock: Clock,
+        audio: bool,
+        persist: bool,
+        save_dir: Option<&std::path::Path>,
+    ) -> Self {
         let version = detect_version(&game.ini, &game.layout.root);
         let root = game.layout.root.clone();
         let names = std::array::from_fn(|index| nls::encode(&game.ini.names[index]));
@@ -376,8 +392,8 @@ impl System {
         } else {
             game.ini.save_file.clone()
         };
-        let save_path = std::env::var_os("AVG32_SAVE_DIR")
-            .map(PathBuf::from)
+        let save_path = save_dir.map(std::path::Path::to_path_buf)
+            .or_else(|| std::env::var_os("AVG32_SAVE_DIR").map(PathBuf::from))
             .unwrap_or_else(|| root.clone())
             .join(save_name);
         let sound = if audio {
@@ -534,8 +550,14 @@ impl System {
         self.mouse.y = if (0..SCREEN_H).contains(&y) { y } else { -999 };
     }
 
+    /// Record a press without advancing text; AVG32 acts on release.
+    pub fn mouse_down(&mut self, right: bool) {
+        self.mouse.pressed[usize::from(right)] = true;
+    }
+
     /// A mouse button release.
     pub fn mouse_up(&mut self, right: bool) {
+        self.mouse.pressed[usize::from(right)] = false;
         if self.backlog_view.is_some() {
             crate::menu::backlog_click(self, right);
             return;

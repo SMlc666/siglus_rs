@@ -12,7 +12,7 @@ chrono.workspace = true
 encoding_rs = "0.8"
 ab_glyph = "0.2"
 siglus_assets = { path = "../siglus_assets" }
-avg32 = { path = "../avg32" }
+avg32 = { path = "../avg32", default-features = false }
 na_mpeg2_decoder = { path = "../na_mpeg2_decoder" }
 image.workspace = true
 
@@ -21,7 +21,9 @@ chrono = { workspace = true, features = ["wasmbind"] }
 cpal = { version = "0.15", features = ["wasm-bindgen"] }
 
 [features]
-desktop-player = ["dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
+default = ["device-audio"]
+device-audio = ["kira/cpal"]
+desktop-player = ["device-audio", "dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
 
 [target.'cfg(not(target_os = "horizon"))'.dependencies]
 kira.workspace = true

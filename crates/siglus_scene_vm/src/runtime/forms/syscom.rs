@@ -2147,7 +2147,7 @@ fn copy_thumb_file(
     let dst_path = thumb_path_for_no_with_config(project_dir, config, dst_no);
     if let Some(src_path) = crate::resource::resolve_game_file(&src_path).ok().flatten() {
         if let Some(parent) = dst_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = ensure_game_dir(parent);
         }
         copy_game_file(&src_path, &dst_path);
     } else {
@@ -2184,7 +2184,7 @@ fn swap_thumb_file(
     }
     if let Some(existing) = pb_existing.as_ref() {
         if let Some(parent) = pa.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = ensure_game_dir(parent);
         }
         rename_game_file(existing, &pa);
     } else {
@@ -2192,7 +2192,7 @@ fn swap_thumb_file(
     }
     if a_exists {
         if let Some(parent) = pb.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = ensure_game_dir(parent);
         }
         rename_game_file(&tmp, &pb);
     } else {
@@ -2213,7 +2213,7 @@ fn copy_save_file(
     let dst_path = slot_path_with_counts(project_dir, quick, dst, save_cnt, quick_cnt);
     if let Some(src_path) = crate::resource::resolve_game_file(&src_path).ok().flatten() {
         if let Some(parent) = dst_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = ensure_game_dir(parent);
         }
         copy_game_file(&src_path, &dst_path);
     } else {
@@ -2244,7 +2244,7 @@ fn swap_save_file(
     }
     if let Some(existing) = pb_existing.as_ref() {
         if let Some(parent) = pa.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = ensure_game_dir(parent);
         }
         rename_game_file(existing, &pa);
     } else {
@@ -2252,7 +2252,7 @@ fn swap_save_file(
     }
     if a_exists {
         if let Some(parent) = pb.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = ensure_game_dir(parent);
         }
         rename_game_file(&tmp, &pb);
     } else {
@@ -2278,8 +2278,17 @@ fn copy_slot(
     if !src_slot.exist {
         return false;
     }
+    if game_fs::scoped_provider_active() {
+        let src_path = slot_path_with_counts(project_dir, quick, src, save_cnt, quick_cnt);
+        let dst_path = slot_path_with_counts(project_dir, quick, dst, save_cnt, quick_cnt);
+        if let Err(err) = copy_scoped_save(&src_path, &dst_path) {
+            log::warn!("copy save slot failed: {err:#}");
+            return false;
+        }
+    } else {
+        copy_save_file(project_dir, quick, save_cnt, quick_cnt, src, dst);
+    }
     *ensure_slot(slots, dst) = src_slot;
-    copy_save_file(project_dir, quick, save_cnt, quick_cnt, src, dst);
     copy_thumb_file(
         project_dir,
         save_cnt,
@@ -2302,6 +2311,10 @@ fn change_slot(
     a: usize,
     b: usize,
 ) -> bool {
+    if game_fs::scoped_provider_active() {
+        log::warn!("save slot swap is unsupported by the current host VFS");
+        return false;
+    }
     ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, a);
     ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, b);
     let max_idx = a.max(b);
@@ -2333,9 +2346,14 @@ fn delete_slot(
     // observes the missing file. We already know the deletion result here, so
     // retain the equivalent negative-cache state directly.
 
-    *ensure_slot(slots, idx) = deleted;
     let path = slot_path_with_counts(project_dir, quick, idx, save_cnt, quick_cnt);
-    remove_game_file(&path);
+    if let Err(err) = remove_game_file_checked(&path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("delete save slot failed: {err:#}");
+            return false;
+        }
+    }
+    *ensure_slot(slots, idx) = deleted;
     remove_thumb_file(project_dir, save_cnt, quick_cnt, quick, thumb_config, idx);
     existed
 }
@@ -2402,12 +2420,9 @@ fn save_capture_flags_sidecar(ctx: &CommandContext, image_path: &Path, params: &
             }
         }
     }
-    if let Some(parent) = image_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let sidecar = capture_flags_path(image_path);
-    if fs::write(&sidecar, out).is_ok() {
-        mark_game_file_written(&sidecar);
+    if let Err(err) = write_game_file(&sidecar, out.as_bytes()) {
+        log::warn!("capture sidecar write failed: {err:#}");
     }
 }
 
@@ -2511,8 +2526,8 @@ fn write_msg_back(ctx: &CommandContext) {
         }
         out.push('\n');
     }
-    if std::fs::write(&path, out).is_ok() {
-        mark_game_file_written(&path);
+    if let Err(err) = write_game_file(&path, out.as_bytes()) {
+        log::warn!("message backlog export failed: {err:#}");
     }
 }
 
@@ -4181,17 +4196,63 @@ fn join_game_path(base: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn remove_game_file(path: &Path) {
-    let _ = fs::remove_file(path);
+fn ensure_game_dir(path: &Path) -> std::io::Result<()> {
+    if game_fs::scoped_provider_active() { game_fs::create_dir_all(path) } else { fs::create_dir_all(path) }
+}
+
+fn write_game_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_game_dir(parent)?;
+    }
+    if game_fs::scoped_provider_active() {
+        game_fs::write(path, bytes)?;
+    } else {
+        fs::write(path, bytes)?;
+    }
+    mark_game_file_written(path);
+    Ok(())
+}
+
+fn remove_game_file_checked(path: &Path) -> std::io::Result<()> {
+    if game_fs::scoped_provider_active() {
+        game_fs::remove_file(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
     crate::resource::invalidate_game_path_cache(path);
+    Ok(())
+}
+
+fn remove_game_file(path: &Path) {
+    if let Err(err) = remove_game_file_checked(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("remove save file failed: {err:#}");
+        }
+    }
+}
+
+fn copy_scoped_save(src: &Path, dst: &Path) -> Result<()> {
+    let bytes = crate::resource::read_file_bytes(src)?;
+    write_game_file(dst, &bytes)?;
+    Ok(())
 }
 
 fn copy_game_file(src: &Path, dst: &Path) {
-    let _ = fs::copy(src, dst);
-    crate::resource::invalidate_game_path_cache(dst);
+    if game_fs::scoped_provider_active() {
+        if let Err(err) = copy_scoped_save(src, dst) {
+            log::warn!("copy save file failed: {err:#}");
+        }
+    } else {
+        let _ = fs::copy(src, dst);
+        crate::resource::invalidate_game_path_cache(dst);
+    }
 }
 
 fn rename_game_file(src: &Path, dst: &Path) {
+    if game_fs::scoped_provider_active() {
+        log::warn!("rename unsupported by host VFS");
+        return;
+    }
     let _ = fs::rename(src, dst);
     crate::resource::invalidate_game_path_cache(src);
     crate::resource::invalidate_game_path_cache(dst);
@@ -4217,13 +4278,19 @@ fn opaque_rgba(img: &RgbaImage) -> RgbaImage {
 
 fn write_rgba_png(path: &Path, img: &RgbaImage) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_game_dir(parent)?;
     }
     let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) else {
         anyhow::bail!("invalid rgba buffer for {}x{} image", img.width, img.height);
     };
-    buf.save(path)?;
-    mark_game_file_written(path);
+    if game_fs::scoped_provider_active() {
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(buf).write_to(&mut encoded, image::ImageFormat::Png)?;
+        write_game_file(path, &encoded.into_inner())?;
+    } else {
+        buf.save(path)?;
+        mark_game_file_written(path);
+    }
     Ok(())
 }
 
@@ -4245,9 +4312,6 @@ fn push_i32_le(out: &mut Vec<u8>, value: i32) {
 }
 
 fn write_rgba_bmp_top_down(path: &Path, img: &RgbaImage) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let width = img.width;
     let height = img.height;
     if width == 0 || height == 0 {
@@ -4281,8 +4345,7 @@ fn write_rgba_bmp_top_down(path: &Path, img: &RgbaImage) -> Result<()> {
         out.push(px[0]);
         out.push(px[3]);
     }
-    fs::write(path, out)?;
-    mark_game_file_written(path);
+    write_game_file(path, &out)?;
     Ok(())
 }
 

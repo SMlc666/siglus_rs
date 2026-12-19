@@ -10,6 +10,7 @@ nfs = ["dep:game-network", "game-network/nfs"]
 smb = ["dep:game-network", "game-network/smb"]
 
 [dependencies]
+game_fs = { path = "../game_fs" }
 game-network = { path = "../game-network", optional = true, default-features = false }
 anyhow = "1"
 encoding_rs = "0.8"

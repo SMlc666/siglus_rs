@@ -1266,6 +1266,14 @@ impl KoeEngine {
         // Decode and perform the original on-memory JITAN conversion on the
         // worker.  This mirrors elm_sound_player.cpp: decode KOE first, then
         // construct a mono time-compressed memory sound before playback.
+        if game_fs::scoped_provider_active() {
+            // Only the owner thread may use the host callback table. The
+            // standalone worker below must never reopen a scoped path on disk.
+            let wav = decode_koe_no_for_project(&self.inner.project_dir, koe_no)?;
+            let wav = crate::audio::jitan::convert_koe_wav(wav, jitan_rate)?;
+            self.finish_koe_start(audio, koe_no, current_append_dir, wav)?;
+            return Ok(());
+        }
         let project_dir = self.inner.project_dir.clone();
         let append_dir = current_append_dir.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
