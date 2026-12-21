@@ -17,13 +17,13 @@ use crate::gameexe::Gameexe;
 use crate::resource::{Kind, Resources};
 use crate::settings::{Settings, channel};
 
-#[cfg(not(target_os = "horizon"))]
+#[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
 mod output;
-#[cfg(not(target_os = "horizon"))]
+#[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
 use kira::manager::{AudioManager, AudioManagerSettings};
-#[cfg(not(target_os = "horizon"))]
+#[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
-#[cfg(not(target_os = "horizon"))]
+#[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
 use kira::tween::Tween;
 
 mod voice_rate;
@@ -368,9 +368,9 @@ impl VoiceArchive {
 
 // ---- playback ----------------------------------------------------------------
 
-#[cfg(not(target_os = "horizon"))]
+#[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
 type Handle = StaticSoundHandle;
-#[cfg(target_os = "horizon")]
+#[cfg(any(target_os = "horizon", not(feature = "device-audio")))]
 type Handle = ();
 
 /// A sound that was started.
@@ -409,7 +409,7 @@ impl Voice {
         if self.looped == looped {
             return;
         }
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
         if let Some(handle) = self.handle.as_mut() {
             if looped {
                 handle.set_loop_region(0.0..);
@@ -485,7 +485,7 @@ impl Ramp {
 pub const WAV_CHANNELS: usize = 16;
 
 pub struct Sound {
-    #[cfg(not(target_os = "horizon"))]
+    #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
     manager: Option<AudioManager<output::Output>>,
     idle_since: Option<u64>,
     output_running: bool,
@@ -580,7 +580,7 @@ impl Sound {
             }
         }
         Self {
-            #[cfg(not(target_os = "horizon"))]
+            #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
             manager: if device && std::env::var_os("REALLIVE_NO_AUDIO").is_none() {
                 AudioManager::new(AudioManagerSettings {
                     backend_settings: default_mode(gameexe) as u8,
@@ -627,7 +627,7 @@ impl Sound {
             return;
         }
         self.mode = mode as u8;
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
         if let Some(manager) = &mut self.manager {
             manager.backend_mut().set_mode(self.mode);
         }
@@ -636,18 +636,18 @@ impl Sound {
     fn wake_output(&mut self, _now: u64) {
         self.idle_since = None;
         self.output_running = true;
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
         if let Some(manager) = &mut self.manager {
             manager.backend_mut().run(true, _now);
         }
     }
 
     pub fn has_device(&self) -> bool {
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
         {
             self.manager.is_some()
         }
-        #[cfg(target_os = "horizon")]
+        #[cfg(any(target_os = "horizon", not(feature = "device-audio")))]
         {
             false
         }
@@ -698,7 +698,7 @@ impl Sound {
     #[allow(unused_variables)]
     fn start(&mut self, pcm: &Pcm, looped: bool, volume: f64, fade_in: u64, now: u64) -> Voice {
         self.wake_output(now);
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
         let handle = self.manager.as_mut().and_then(|manager| {
             let data = StaticSoundData::from_cursor(std::io::Cursor::new(pcm.to_wav())).ok()?;
             let mut settings = StaticSoundSettings::new().volume(volume);
@@ -711,7 +711,7 @@ impl Sound {
             }
             manager.play(data.with_settings(settings)).ok()
         });
-        #[cfg(target_os = "horizon")]
+        #[cfg(any(target_os = "horizon", not(feature = "device-audio")))]
         let handle = None;
         Voice {
             handle,
@@ -725,11 +725,11 @@ impl Sound {
     }
 
     fn stop(voice: Option<Voice>, fade: u64) {
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
         if let Some(mut handle) = voice.and_then(|v| v.handle) {
             handle.stop(tween(fade));
         }
-        #[cfg(target_os = "horizon")]
+        #[cfg(any(target_os = "horizon", not(feature = "device-audio")))]
         let _ = (voice, fade);
     }
 
@@ -739,7 +739,7 @@ impl Sound {
             return;
         }
         if let Some(v) = voice {
-            #[cfg(not(target_os = "horizon"))]
+            #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
             if let Some(handle) = v.handle.as_mut() {
                 handle.stop(tween(fade));
             }
@@ -918,7 +918,7 @@ impl Sound {
             return;
         }
         if let Some(v) = self.bgm.as_mut() {
-            #[cfg(not(target_os = "horizon"))]
+            #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
             if let Some(handle) = v.handle.as_mut() {
                 handle.pause(tween(0));
             }
@@ -928,7 +928,7 @@ impl Sound {
 
     pub fn bgm_resume(&mut self, now: u64) {
         if let Some(v) = self.bgm.as_mut() {
-            #[cfg(not(target_os = "horizon"))]
+            #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
             if let Some(handle) = v.handle.as_mut() {
                 handle.resume(tween(0));
             }
@@ -1241,7 +1241,7 @@ impl Sound {
         {
             self.output_running = false;
         }
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
         if let Some(manager) = &mut self.manager {
             manager.backend_mut().run(self.output_running, now);
         }
@@ -1249,7 +1249,7 @@ impl Sound {
 
     #[allow(unused_variables)]
     fn apply_volumes(&mut self, settings: &Settings, now: u64) {
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
         {
             if self.manager.is_none() {
                 return;
@@ -1301,7 +1301,7 @@ impl Sound {
     }
 }
 
-#[cfg(not(target_os = "horizon"))]
+#[cfg(all(not(target_os = "horizon"), feature = "device-audio"))]
 fn tween(ms: u64) -> Tween {
     Tween {
         duration: std::time::Duration::from_millis(ms),

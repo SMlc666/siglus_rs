@@ -10,8 +10,9 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
-default = ["device-audio", "desktop-icon"]
+default = ["device-audio", "desktop-icon", "desktop-controller"]
 device-audio = ["kira/cpal"]
+desktop-controller = ["dep:gilrs"]
 # Only standalone desktop windows need the bundled fallback icon.
 desktop-icon = []
 nfs = ["dep:game-network", "game-network/nfs", "siglus_assets/nfs"]
@@ -58,7 +59,7 @@ path = "src/bin/mesh_asset_tool.rs"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 serde_json = "1"
-gilrs = "0.11.2"
+gilrs = { version = "0.11.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
