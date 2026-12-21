@@ -26,6 +26,7 @@ device-audio = ["kira/cpal"]
 desktop-player = ["device-audio", "dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
 
 [target.'cfg(not(target_os = "horizon"))'.dependencies]
+cpal = "0.15"
 kira.workspace = true
 bytemuck = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
