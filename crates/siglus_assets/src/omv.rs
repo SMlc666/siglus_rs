@@ -10,7 +10,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use game_network::fs::File;
 #[cfg(not(any(feature="nfs", feature="smb")))]
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::path::Path;
 
 pub const OMV_THEORA_TYPE_RGB: u32 = 0;
@@ -92,21 +93,32 @@ impl OmvFile {
     /// Read only the fixed metadata prefix required by [`OmvHeader`].
     /// This is used by READY/metadata paths so they do not parse seek tables or
     /// scan the movie payload before playback actually starts.
-    pub fn read_header(path: impl AsRef<Path>) -> Result<OmvHeader> {
-        let path = path.as_ref();
-        let mut file = File::open(path).with_context(|| format!("open OMV: {}", path.display()))?;
+    pub fn read_header_from_reader<R: Read>(mut file: R, label: &str) -> Result<OmvHeader> {
         let mut header_prefix = [0u8; OMV_HEADER_MIN_SIZE];
         file.read_exact(&mut header_prefix)
-            .with_context(|| format!("read OMV header: {}", path.display()))?;
+            .with_context(|| format!("read OMV header: {label}"))?;
         read_header(&header_prefix)
     }
 
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn read_header(path: impl AsRef<Path>) -> Result<OmvHeader> {
         let path = path.as_ref();
-        let mut file = File::open(path).with_context(|| format!("open OMV: {}", path.display()))?;
+        let file = File::open(path).with_context(|| format!("open OMV: {}", path.display()))?;
+        Self::read_header_from_reader(file, &path.display().to_string())
+    }
+
+    pub fn open_from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::open_from_reader(Cursor::new(bytes), "<memory>")
+    }
+
+    pub fn open_from_reader<R: Read + Seek>(mut file: R, label: &str) -> Result<Self> {
+        let file_len = file
+            .seek(SeekFrom::End(0))
+            .with_context(|| format!("stat OMV: {label}"))?;
+        file.seek(SeekFrom::Start(0))
+            .with_context(|| format!("rewind OMV: {label}"))?;
         let mut header_prefix = [0u8; OMV_HEADER_MIN_SIZE];
         file.read_exact(&mut header_prefix)
-            .with_context(|| format!("read OMV header: {}", path.display()))?;
+            .with_context(|| format!("read OMV header: {label}"))?;
         let header = read_header(&header_prefix)?;
         let header_size = usize::try_from(header.header_size)
             .map_err(|_| anyhow!("OMV header size does not fit usize"))?;
@@ -115,7 +127,7 @@ impl OmvFile {
         }
 
         file.seek(SeekFrom::Start(header.header_size as u64))
-            .with_context(|| format!("seek OMV tables: {}", path.display()))?;
+            .with_context(|| format!("seek OMV tables: {label}"))?;
 
         let page_count = usize::try_from(header.page_count_hint)
             .map_err(|_| anyhow!("OMV page count does not fit usize"))?;
@@ -131,10 +143,6 @@ impl OmvFile {
             .checked_add(pages_bytes as u64)
             .and_then(|offset| offset.checked_add(packets_bytes as u64))
             .ok_or_else(|| anyhow!("OMV table end offset overflow"))?;
-        let file_len = file
-            .metadata()
-            .with_context(|| format!("stat OMV: {}", path.display()))?
-            .len();
         if seek_top > file_len {
             bail!(
                 "OMV seek tables exceed file size: table_end={} file_size={}",
@@ -146,12 +154,12 @@ impl OmvFile {
         let mut page_table = vec![0u8; pages_bytes];
         if !page_table.is_empty() {
             file.read_exact(&mut page_table)
-                .with_context(|| format!("read OMV page table: {}", path.display()))?;
+                .with_context(|| format!("read OMV page table: {label}"))?;
         }
         let mut packet_table = vec![0u8; packets_bytes];
         if !packet_table.is_empty() {
             file.read_exact(&mut packet_table)
-                .with_context(|| format!("read OMV packet table: {}", path.display()))?;
+                .with_context(|| format!("read OMV packet table: {label}"))?;
         }
 
         let pages = parse_pages(&page_table, page_count)?;
@@ -173,6 +181,12 @@ impl OmvFile {
             seek_top,
             ogg_data_offset,
         })
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path).with_context(|| format!("open OMV: {}", path.display()))?;
+        Self::open_from_reader(file, &path.display().to_string())
     }
 
     /// Resolve the original tona3 key-page seek plan for a video frame.
@@ -319,6 +333,15 @@ impl OmvFile {
         Ok(BufReader::new(file))
     }
 
+    /// Open an in-memory cursor positioned at the embedded Ogg bitstream.
+    pub fn open_embedded_ogg_cursor(&self, bytes: Arc<[u8]>) -> Result<Cursor<Arc<[u8]>>> {
+        let mut cursor = Cursor::new(bytes);
+        cursor
+            .seek(SeekFrom::Start(self.ogg_data_offset))
+            .context("seek embedded Ogg in memory")?;
+        Ok(cursor)
+    }
+
     /// Read the embedded Ogg bitstream as bytes for legacy/full-decode callers.
     /// Header inspection and streaming playback should use [`Self::open`] and
     /// [`Self::open_embedded_ogg_reader`] instead.
@@ -433,7 +456,7 @@ fn read_i32(buf: &[u8], offset: usize) -> Result<i32> {
     Ok(read_u32(buf, offset)? as i32)
 }
 
-fn file_has_ogg_magic(file: &mut File, offset: u64) -> Result<bool> {
+fn file_has_ogg_magic<R: Read + Seek>(file: &mut R, offset: u64) -> Result<bool> {
     file.seek(SeekFrom::Start(offset))?;
     let mut magic = [0u8; 4];
     match file.read_exact(&mut magic) {
@@ -443,7 +466,7 @@ fn file_has_ogg_magic(file: &mut File, offset: u64) -> Result<bool> {
     }
 }
 
-fn find_ogg_offset_in_file(file: &mut File, start: u64) -> Result<u64> {
+fn find_ogg_offset_in_file<R: Read + Seek>(file: &mut R, start: u64) -> Result<u64> {
     file.seek(SeekFrom::Start(start))?;
     let mut absolute = start;
     let mut carry = Vec::<u8>::new();

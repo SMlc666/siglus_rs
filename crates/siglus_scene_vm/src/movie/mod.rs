@@ -609,7 +609,6 @@ impl MovieManager {
     }
 
     pub fn prepare_omv(&mut self, file_name: &str) -> Result<MovieInfo> {
-        require_native_movie_io()?;
         let path = crate::resource::find_omv_path_with_append_dir(
             &self.project_dir,
             &self.current_append_dir,
@@ -827,9 +826,11 @@ impl MovieManager {
     }
 
     fn resolve_mov_path_cached(&mut self, file_name: &str) -> Result<PathBuf> {
-        require_native_movie_io()?;
         let key = (self.current_append_dir.clone(), file_name.to_string());
         if let Some(path) = self.path_cache.get(&key) {
+            if !is_omv_path(path) {
+                require_native_movie_io()?;
+            }
             return Ok(path.clone());
         }
         let path = resolve_mov_path(&self.project_dir, &self.current_append_dir, file_name)?;
@@ -1410,7 +1411,9 @@ impl MovieManager {
     }
 
     fn ensure_preview_frame_for_path(&mut self, path: PathBuf) -> Result<Arc<RgbaImage>> {
-        require_native_movie_io()?;
+        if !is_omv_path(&path) {
+            require_native_movie_io()?;
+        }
         if let Some(frame) = self.preview_cache.get(&path) {
             return Ok(frame.clone());
         }
@@ -1583,14 +1586,22 @@ fn require_native_movie_io() -> Result<()> {
     Ok(())
 }
 
+fn is_omv_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("omv"))
+}
+
 fn resolve_mov_path(
     project_dir: &Path,
     current_append_dir: &str,
     file_name: &str,
 ) -> Result<PathBuf> {
-    require_native_movie_io()?;
     let (path, _ty) =
         crate::resource::find_mov_path_with_append_dir(project_dir, current_append_dir, file_name)?;
+    if !is_omv_path(&path) {
+        require_native_movie_io()?;
+    }
     Ok(path)
 }
 
@@ -2593,12 +2604,22 @@ fn wmv_yuv_frame_to_rgba(frame: &wmv_decoder::YuvFrame) -> RgbaImage {
 }
 
 fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
+    let scoped_bytes: Option<Arc<[u8]>> = if game_fs::scoped_provider_active() {
+        Some(Arc::from(read_movie_bytes(&path)?))
+    } else {
+        None
+    };
     let (tx, rx) = mpsc::sync_channel(OMV_STREAM_CHANNEL_CAPACITY);
     let request_frame = Arc::new(AtomicUsize::new(0));
     let worker_request_frame = request_frame.clone();
     thread::spawn(move || {
         lower_worker_thread_priority();
-        let result = stream_omv_video_worker(path.as_path(), tx.clone(), worker_request_frame);
+        let result = stream_omv_video_worker(
+            path.as_path(),
+            scoped_bytes,
+            tx.clone(),
+            worker_request_frame,
+        );
         if let Err(err) = result {
             let _ = tx.send(Err(format!("{:#}", err)));
         }
@@ -2626,15 +2647,57 @@ fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
     })
 }
 
+enum OmvOggReader {
+    File(std::io::BufReader<fs::File>),
+    Memory(std::io::Cursor<Arc<[u8]>>),
+}
+
+impl Read for OmvOggReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(r) => r.read(buf),
+            Self::Memory(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for OmvOggReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::File(r) => r.seek(pos),
+            Self::Memory(r) => r.seek(pos),
+        }
+    }
+}
+
+fn open_omv_ogg_reader(
+    omv: &siglus_assets::omv::OmvFile,
+    path: &Path,
+    scoped_bytes: Option<&Arc<[u8]>>,
+) -> Result<OmvOggReader> {
+    if let Some(bytes) = scoped_bytes {
+        Ok(OmvOggReader::Memory(
+            omv.open_embedded_ogg_cursor(Arc::clone(bytes))?,
+        ))
+    } else {
+        Ok(OmvOggReader::File(omv.open_embedded_ogg_reader(path)?))
+    }
+}
+
 fn stream_omv_video_worker(
     path: &Path,
+    scoped_bytes: Option<Arc<[u8]>>,
     tx: mpsc::SyncSender<Result<OmvStreamEvent, String>>,
     request_frame: Arc<AtomicUsize>,
 ) -> Result<()> {
-    let omv = siglus_assets::omv::OmvFile::open(path)
-        .with_context(|| format!("open OMV index: {}", path.display()))?;
-    let reader = omv
-        .open_embedded_ogg_reader(path)
+    let omv = if let Some(bytes) = scoped_bytes.as_ref() {
+        siglus_assets::omv::OmvFile::open_from_bytes(bytes)
+            .with_context(|| format!("open OMV index from scoped VFS: {}", path.display()))?
+    } else {
+        siglus_assets::omv::OmvFile::open(path)
+            .with_context(|| format!("open OMV index: {}", path.display()))?
+    };
+    let reader = open_omv_ogg_reader(&omv, path, scoped_bytes.as_ref())
         .with_context(|| format!("open embedded Ogg stream: {}", path.display()))?;
     let mut video_tf = siglus_omv_decoder::TheoraVideoStream::open(reader)
         .with_context(|| format!("open streaming Theora decoder: {}", path.display()))?;
@@ -2726,9 +2789,10 @@ fn stream_omv_video_worker(
                         target_frame,
                         index_err
                     );
-                    let reader = omv.open_embedded_ogg_reader(path).with_context(|| {
-                        format!("reopen embedded Ogg stream: {}", path.display())
-                    })?;
+                    let reader = open_omv_ogg_reader(&omv, path, scoped_bytes.as_ref())
+                        .with_context(|| {
+                            format!("reopen embedded Ogg stream: {}", path.display())
+                        })?;
                     let mut restarted = siglus_omv_decoder::TheoraVideoStream::open(reader)
                         .with_context(|| {
                             format!("restart streaming Theora decoder: {}", path.display())
@@ -3878,6 +3942,14 @@ fn read_omv_header_for_path(path: &Path) -> Result<siglus_assets::omv::OmvHeader
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn read_omv_header_for_path(path: &Path) -> Result<siglus_assets::omv::OmvHeader> {
+    if game_fs::scoped_provider_active() {
+        let reader = game_fs::open(path)
+            .with_context(|| format!("open OMV via scoped VFS: {}", path.display()))?;
+        return siglus_assets::omv::OmvFile::read_header_from_reader(
+            reader,
+            &path.display().to_string(),
+        );
+    }
     siglus_assets::omv::OmvFile::read_header(path)
 }
 
@@ -4419,10 +4491,19 @@ fn decode_omv_preview_frame(path: &Path) -> Result<Arc<RgbaImage>> {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let omv = siglus_assets::omv::OmvFile::open(path)
-            .with_context(|| format!("open OMV index: {}", path.display()))?;
-        let reader = omv
-            .open_embedded_ogg_reader(path)
+        let scoped_bytes: Option<Arc<[u8]>> = if game_fs::scoped_provider_active() {
+            Some(Arc::from(read_movie_bytes(path)?))
+        } else {
+            None
+        };
+        let omv = if let Some(bytes) = scoped_bytes.as_ref() {
+            siglus_assets::omv::OmvFile::open_from_bytes(bytes)
+                .with_context(|| format!("open OMV index from scoped VFS: {}", path.display()))?
+        } else {
+            siglus_assets::omv::OmvFile::open(path)
+                .with_context(|| format!("open OMV index: {}", path.display()))?
+        };
+        let reader = open_omv_ogg_reader(&omv, path, scoped_bytes.as_ref())
             .with_context(|| format!("open embedded Ogg stream: {}", path.display()))?;
         let mut stream = siglus_omv_decoder::TheoraVideoStream::open(reader)
             .with_context(|| format!("open streaming Theora decoder: {}", path.display()))?;
