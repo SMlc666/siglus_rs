@@ -208,7 +208,6 @@ fn read_audio_container_bytes(path: &Path) -> Result<Vec<u8>> {
         .with_context(|| format!("read audio container: {}", path.display()))
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn parse_ovk_entries_from_bytes(bytes: &[u8]) -> Result<Vec<ovk::OvkEntry>> {
     if bytes.len() < 4 {
         bail!("OVK: header too small");
@@ -247,7 +246,6 @@ fn parse_ovk_entries_from_bytes(bytes: &[u8]) -> Result<Vec<ovk::OvkEntry>> {
     Ok(entries)
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn extract_ovk_entry_from_bytes(bytes: &[u8], idx: usize) -> Result<Vec<u8>> {
     let entries = parse_ovk_entries_from_bytes(bytes)?;
     let entry = entries.get(idx).copied().ok_or_else(|| {
@@ -268,7 +266,6 @@ fn extract_ovk_entry_from_bytes(bytes: &[u8], idx: usize) -> Result<Vec<u8>> {
     Ok(bytes[start..end].to_vec())
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn decrypt_owp_bytes(mut bytes: Vec<u8>) -> Vec<u8> {
     for b in &mut bytes {
         *b ^= ovk::OwpFile::DEFAULT_XOR_KEY;
@@ -462,7 +459,19 @@ pub fn decode_bgm_to_wav_bytes(
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
-                anyhow::ensure!(!game_fs::scoped_provider_active(), "native OVK path unsupported through scoped VFS");
+                if game_fs::scoped_provider_active() {
+                    let bytes = read_audio_container_bytes(input)?;
+                    let ogg =
+                        extract_ovk_entry_from_bytes(&bytes, idx).context("extract OVK entry")?;
+                    let wav_bytes =
+                        siglus_assets::vorbis::decode_ogg_vorbis_reader_to_wav(Cursor::new(ogg))
+                            .context("decode OVK(entry) -> WAV")?;
+                    return Ok(BgmDecoded {
+                        container: kind,
+                        wav_bytes,
+                        description: format!("OVK:{}[{}]", input.display(), idx),
+                    });
+                }
                 let pack = ovk::OvkPack::open(input)
                     .with_context(|| format!("open OVK: {}", input.display()))?;
                 let entry_cnt = pack.entries().len();
@@ -495,7 +504,18 @@ pub fn decode_bgm_to_wav_bytes(
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
-                anyhow::ensure!(!game_fs::scoped_provider_active(), "native OWP path unsupported through scoped VFS");
+                if game_fs::scoped_provider_active() {
+                    let bytes = read_audio_container_bytes(input)?;
+                    let ogg = decrypt_owp_bytes(bytes);
+                    let wav_bytes =
+                        siglus_assets::vorbis::decode_ogg_vorbis_reader_to_wav(Cursor::new(ogg))
+                            .context("decode OWP -> WAV")?;
+                    return Ok(BgmDecoded {
+                        container: kind,
+                        wav_bytes,
+                        description: format!("OWP:{}", input.display()),
+                    });
+                }
                 let owp = ovk::OwpFile::open(input)
                     .with_context(|| format!("open OWP: {}", input.display()))?;
                 let wav_bytes = owp.decode_vorbis_wav().context("decode OWP -> WAV")?;
@@ -567,7 +587,29 @@ pub fn decode_ovk_entry_by_no_to_wav_bytes(
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        anyhow::ensure!(!game_fs::scoped_provider_active(), "native OVK path unsupported through scoped VFS");
+        if game_fs::scoped_provider_active() {
+            let bytes = read_audio_container_bytes(input)?;
+            let entries = parse_ovk_entries_from_bytes(&bytes)?;
+            let idx = entries
+                .iter()
+                .position(|e| e.no == entry_no)
+                .with_context(|| {
+                    format!(
+                        "OVK entry not found: no={} file={}",
+                        entry_no,
+                        input.display()
+                    )
+                })?;
+            let ogg = extract_ovk_entry_from_bytes(&bytes, idx)?;
+            let wav_bytes =
+                siglus_assets::vorbis::decode_ogg_vorbis_reader_to_wav(Cursor::new(ogg))
+                    .with_context(|| format!("decode OVK(entry no={entry_no}) -> WAV"))?;
+            return Ok(BgmDecoded {
+                container: BgmContainer::Ovk,
+                wav_bytes,
+                description: format!("OVK:{}#{}", input.display(), entry_no),
+            });
+        }
         let pack =
             ovk::OvkPack::open(input).with_context(|| format!("open OVK: {}", input.display()))?;
         let idx = pack
@@ -618,7 +660,12 @@ pub fn extract_ogg_bytes(
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
-                anyhow::ensure!(!game_fs::scoped_provider_active(), "native OVK path unsupported through scoped VFS");
+                if game_fs::scoped_provider_active() {
+                    let bytes = read_audio_container_bytes(input)?;
+                    let ogg =
+                        extract_ovk_entry_from_bytes(&bytes, idx).context("extract OVK entry")?;
+                    return Ok((ogg, format!("OVK:{}[{}]", input.display(), idx)));
+                }
                 let pack = ovk::OvkPack::open(input)
                     .with_context(|| format!("open OVK: {}", input.display()))?;
                 let entry_cnt = pack.entries().len();
@@ -638,7 +685,11 @@ pub fn extract_ogg_bytes(
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
-                anyhow::ensure!(!game_fs::scoped_provider_active(), "native OWP path unsupported through scoped VFS");
+                if game_fs::scoped_provider_active() {
+                    let bytes = read_audio_container_bytes(input)?;
+                    let ogg = decrypt_owp_bytes(bytes);
+                    return Ok((ogg, format!("OWP:{}", input.display())));
+                }
                 let owp = ovk::OwpFile::open(input)
                     .with_context(|| format!("open OWP: {}", input.display()))?;
                 let ogg = owp.decrypt_to_vec().context("decrypt OWP -> Ogg")?;
