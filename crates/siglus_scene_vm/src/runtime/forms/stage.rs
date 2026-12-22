@@ -6264,6 +6264,39 @@ fn sync_object_dst_clip_backend(
     }
 }
 
+fn sync_gfx_object_clips_from_props(
+    ctx: &mut CommandContext,
+    obj: &ObjectState,
+    stage_idx: i64,
+    obj_idx: usize,
+) {
+    let dst_clip = object_dst_clip_from_props(&ctx.ids, obj);
+    let src_clip = object_src_clip_from_props(&ctx.ids, obj);
+    let (gfx, images, layers) = (&mut ctx.gfx, &mut ctx.images, &mut ctx.layers);
+    let _ = gfx.object_set_clip(
+        images,
+        layers,
+        stage_idx,
+        obj_idx as i64,
+        if dst_clip.is_some() { 1 } else { 0 },
+        dst_clip.map(|c| c.left as i64).unwrap_or(0),
+        dst_clip.map(|c| c.top as i64).unwrap_or(0),
+        dst_clip.map(|c| c.right as i64).unwrap_or(0),
+        dst_clip.map(|c| c.bottom as i64).unwrap_or(0),
+    );
+    let _ = gfx.object_set_src_clip(
+        images,
+        layers,
+        stage_idx,
+        obj_idx as i64,
+        if src_clip.is_some() { 1 } else { 0 },
+        src_clip.map(|c| c.left as i64).unwrap_or(0),
+        src_clip.map(|c| c.top as i64).unwrap_or(0),
+        src_clip.map(|c| c.right as i64).unwrap_or(0),
+        src_clip.map(|c| c.bottom as i64).unwrap_or(0),
+    );
+}
+
 fn sync_object_src_clip_backend(
     ctx: &mut CommandContext,
     obj: &ObjectState,
@@ -6384,6 +6417,7 @@ fn duplicate_object_tree_backends_for_copy_with_layers(
                             hide_embedded_gfx_backing(ctx, embedded_tree, stage_idx, obj_slot);
                         }
                         sync_special_gfx_sprite_for_object(ctx, stage_idx, obj_slot, obj);
+                        sync_gfx_object_clips_from_props(ctx, obj, stage_idx, obj_slot);
                         ObjectBackend::Gfx
                     }
                     Err(err) => {
@@ -6936,6 +6970,7 @@ fn restore_object_backend_after_load(
                         obj.file_name = None;
                     } else {
                         sync_special_gfx_sprite_for_object(ctx, stage_idx, obj_slot, obj);
+                        sync_gfx_object_clips_from_props(ctx, obj, stage_idx, obj_slot);
                         obj.backend = ObjectBackend::Gfx;
                     }
                 } else {
@@ -6967,6 +7002,7 @@ fn restore_object_backend_after_load(
                             hide_embedded_gfx_backing(ctx, embedded_tree, stage_idx, obj_slot);
                         }
                         sync_special_gfx_sprite_for_object(ctx, stage_idx, obj_slot, obj);
+                        sync_gfx_object_clips_from_props(ctx, obj, stage_idx, obj_slot);
                         obj.backend = ObjectBackend::Gfx;
                     }
                 } else {
