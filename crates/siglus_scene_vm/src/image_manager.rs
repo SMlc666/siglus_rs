@@ -264,6 +264,7 @@ pub struct ImageManager {
     solid_to_id: HashMap<(u8, u8, u8, u8), WeakImageHandle>,
     images: HashMap<ImageKey, WeakImageHandle>,
     next_id: u32,
+    organize_tick: u32,
     /// Recently used G00 albums, kept alive after their last handle drops.
     /// Scripts free and recreate objects with the same image (GameData's
     /// 1080p text overlay, once per line), which decoded the file again
@@ -419,6 +420,7 @@ impl ImageManager {
             solid_to_id: HashMap::new(),
             images: HashMap::new(),
             next_id: 0,
+            organize_tick: 0,
             recent_albums: std::collections::VecDeque::new(),
         }
     }
@@ -632,7 +634,7 @@ impl ImageManager {
     fn decode_composed_g00_part(
         &mut self,
         part: &G00ComposePart,
-    ) -> Result<(RgbaImage, (u32, u32))> {
+    ) -> Result<(Arc<RgbaImage>, (u32, u32))> {
         let (path, ty) = crate::resource::find_g00_image_with_append_dir(
             &self.project_dir,
             &self.current_append_dir,
@@ -673,7 +675,7 @@ impl ImageManager {
         let original_size = self
             .original_size(&id)
             .context("missing composed g00 source size")?;
-        Ok(((*image).clone(), original_size))
+        Ok((image, original_size))
     }
 
     /// Load Siglus/Tona3's composed-G00 descriptor syntax:
@@ -714,7 +716,8 @@ impl ImageManager {
                 (first.x as u32, first.y as u32),
             )
         } else {
-            self.decode_composed_g00_part(first)?
+            let (base, size) = self.decode_composed_g00_part(first)?;
+            ((*base).clone(), size)
         };
 
         let base_center_x = composed.center_x;
@@ -984,6 +987,13 @@ impl ImageManager {
 
     /// Like C_tnm_d3d_resource_manager::organize(), remove expired weak
     /// registrations. Pixel storage is already freed when its last owner drops.
+    pub fn organize_periodic(&mut self) {
+        self.organize_tick = self.organize_tick.wrapping_add(1);
+        if self.organize_tick % 60 == 0 {
+            self.organize();
+        }
+    }
+
     pub fn organize(&mut self) {
         self.images.retain(|_, id| id.album.strong_count() != 0);
         self.key_to_id.retain(|_, id| id.album.strong_count() != 0);

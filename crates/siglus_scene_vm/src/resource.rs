@@ -487,7 +487,7 @@ pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Optio
 
 pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Option<PathBuf>> {
     if game_fs::scoped_provider_active() {
-        return Ok(game_fs::resolve_scoped_case_insensitive(path)?.filter(|candidate| game_fs::is_file(candidate)));
+        return Ok(game_fs::resolve_scoped_case_insensitive_file(path)?);
     }
     #[cfg(any(feature="nfs", feature="smb"))]
     if fs::is_remote(path) {

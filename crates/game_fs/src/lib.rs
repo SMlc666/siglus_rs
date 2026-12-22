@@ -65,9 +65,48 @@ pub trait GameFsProvider: Send + Sync {
 static GLOBAL_PROVIDER: std::sync::Mutex<Option<std::sync::Arc<dyn GameFsProvider>>> =
     std::sync::Mutex::new(None);
 
+#[derive(Clone)]
+enum FoldedDirEntry {
+    Unique(PathBuf, bool),
+    Ambiguous,
+}
+
+#[derive(Default)]
+struct ScopedPathCache {
+    provider: Option<std::sync::Weak<dyn GameFsProvider>>,
+    dir_entries: std::collections::HashMap<PathBuf, Option<std::collections::HashMap<String, FoldedDirEntry>>>,
+    resolved: std::collections::HashMap<PathBuf, Option<(PathBuf, bool)>>,
+}
+
+impl ScopedPathCache {
+    fn sync_provider(&mut self, provider: &std::sync::Arc<dyn GameFsProvider>) {
+        let same = self.provider.as_ref().is_some_and(|w| {
+            w.strong_count() > 0 && std::sync::Weak::ptr_eq(w, &std::sync::Arc::downgrade(provider))
+        });
+        if !same {
+            self.provider = Some(std::sync::Arc::downgrade(provider));
+            self.dir_entries.clear();
+            self.resolved.clear();
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.dir_entries.clear();
+        self.resolved.clear();
+    }
+}
+
+const SCOPED_PATH_CACHE_LIMIT: usize = 4096;
+
 thread_local! {
     static SCOPED_PROVIDER: std::cell::RefCell<Option<std::sync::Arc<dyn GameFsProvider>>> =
         const { std::cell::RefCell::new(None) };
+    static SCOPED_PATH_CACHE: std::cell::RefCell<ScopedPathCache> =
+        std::cell::RefCell::new(ScopedPathCache::default());
+}
+
+fn invalidate_scoped_path_cache() {
+    SCOPED_PATH_CACHE.with(|cache| cache.borrow_mut().invalidate());
 }
 
 /// Set or clear a process-wide fallback [`GameFsProvider`].
@@ -99,49 +138,155 @@ pub fn scoped_provider_active() -> bool {
     SCOPED_PROVIDER.with(|slot| slot.borrow().is_some())
 }
 
+fn cached_dir_entry(
+    provider: &std::sync::Arc<dyn GameFsProvider>,
+    dir: &Path,
+    folded: &str,
+) -> io::Result<Option<FoldedDirEntry>> {
+    let cached = SCOPED_PATH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.sync_provider(provider);
+        cache.dir_entries.get(dir).map(|opt| {
+            opt.as_ref().and_then(|map| map.get(folded).cloned())
+        })
+    });
+    if let Some(hit) = cached {
+        return Ok(hit);
+    }
+
+    if !provider.is_dir(dir) {
+        SCOPED_PATH_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            cache.sync_provider(provider);
+            if cache.dir_entries.len() >= 1024 {
+                cache.dir_entries.clear();
+            }
+            cache.dir_entries.insert(dir.to_path_buf(), None);
+        });
+        return Ok(None);
+    }
+
+    let mut map: std::collections::HashMap<String, FoldedDirEntry> = std::collections::HashMap::new();
+    for entry in provider.read_dir(dir)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_lowercase()) else {
+            continue;
+        };
+        let is_dir = entry.is_dir();
+        let entry_path = entry.path();
+        map.entry(name)
+            .and_modify(|existing| *existing = FoldedDirEntry::Ambiguous)
+            .or_insert(FoldedDirEntry::Unique(entry_path, is_dir));
+    }
+    let result = map.get(folded).cloned();
+    SCOPED_PATH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.sync_provider(provider);
+        if cache.dir_entries.len() >= 1024 {
+            cache.dir_entries.clear();
+        }
+        cache.dir_entries.insert(dir.to_path_buf(), Some(map));
+    });
+    Ok(result)
+}
+
+fn resolve_scoped_case_insensitive_with_kind(path: &Path) -> io::Result<Option<(PathBuf, bool)>> {
+    let provider = SCOPED_PROVIDER
+        .with(|slot| slot.borrow().clone())
+        .ok_or(io::ErrorKind::Unsupported)?;
+
+    if let Some(hit) = SCOPED_PATH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.sync_provider(&provider);
+        cache.resolved.get(path).cloned()
+    }) {
+        return Ok(hit);
+    }
+
+    let result = if provider.is_file(path) {
+        Some((path.to_owned(), true))
+    } else if provider.is_dir(path) {
+        Some((path.to_owned(), false))
+    } else {
+        let mut suffix = Vec::new();
+        let mut parent = path;
+        while !provider.is_dir(parent) {
+            let (Some(base), Some(name)) = (parent.parent(), parent.file_name()) else {
+                SCOPED_PATH_CACHE.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    cache.sync_provider(&provider);
+                    if cache.resolved.len() >= SCOPED_PATH_CACHE_LIMIT {
+                        cache.resolved.clear();
+                    }
+                    cache.resolved.insert(path.to_path_buf(), None);
+                });
+                return Ok(None);
+            };
+            suffix.push(name);
+            parent = base;
+        }
+        let mut resolved = parent.to_path_buf();
+        let mut resolved_is_file = false;
+        let mut found_all = true;
+        for name in suffix.into_iter().rev() {
+            let candidate = resolved.join(name);
+            if provider.is_file(&candidate) {
+                resolved = candidate;
+                resolved_is_file = true;
+                continue;
+            }
+            if provider.is_dir(&candidate) {
+                resolved = candidate;
+                resolved_is_file = false;
+                continue;
+            }
+            let Some(name_str) = name.to_str() else {
+                found_all = false;
+                break;
+            };
+            let folded = name_str.to_lowercase();
+            match cached_dir_entry(&provider, &resolved, &folded)? {
+                Some(FoldedDirEntry::Unique(entry_path, is_dir)) => {
+                    resolved = entry_path;
+                    resolved_is_file = !is_dir;
+                }
+                Some(FoldedDirEntry::Ambiguous) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ambiguous path spelling",
+                    ));
+                }
+                None => {
+                    found_all = false;
+                    break;
+                }
+            }
+        }
+        found_all.then_some((resolved, resolved_is_file))
+    };
+
+    SCOPED_PATH_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.sync_provider(&provider);
+        if cache.resolved.len() >= SCOPED_PATH_CACHE_LIMIT {
+            cache.resolved.clear();
+        }
+        cache.resolved.insert(path.to_path_buf(), result.clone());
+    });
+    Ok(result)
+}
+
 /// Resolve a path through the current scoped provider without touching OS fs.
 /// Match exact leaf names first, then a single case-insensitive spelling.
 pub fn resolve_scoped_case_insensitive(path: &Path) -> io::Result<Option<PathBuf>> {
-    let provider = SCOPED_PROVIDER.with(|slot| slot.borrow().clone())
-        .ok_or(io::ErrorKind::Unsupported)?;
-    if provider.is_file(path) || provider.is_dir(path) {
-        return Ok(Some(path.to_owned()));
-    }
-    let mut suffix = Vec::new();
-    let mut parent = path;
-    while !provider.is_dir(parent) {
-        let (Some(base), Some(name)) = (parent.parent(), parent.file_name()) else {
-            return Ok(None);
-        };
-        suffix.push(name);
-        parent = base;
-    }
-    let mut resolved = parent.to_path_buf();
-    for name in suffix.into_iter().rev() {
-        let candidate = resolved.join(name);
-        if provider.is_file(&candidate) || provider.is_dir(&candidate) {
-            resolved = candidate;
-            continue;
-        }
-        if !provider.is_dir(&resolved) {
-            return Ok(None);
-        }
-        let Some(name) = name.to_str() else { return Ok(None) };
-        let folded = name.to_lowercase();
-        let mut found = None;
-        for entry in provider.read_dir(&resolved)? {
-            let entry = entry?;
-            if entry.file_name().to_str().is_some_and(|s| s.to_lowercase() == folded) {
-                if found.is_some() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "ambiguous path spelling"));
-                }
-                found = Some(entry.path());
-            }
-        }
-        let Some(found) = found else { return Ok(None) };
-        resolved = found;
-    }
-    Ok(Some(resolved))
+    Ok(resolve_scoped_case_insensitive_with_kind(path)?.map(|(p, _)| p))
+}
+
+/// Resolve an existing file through the current scoped provider without an extra
+/// `is_file` round-trip.
+pub fn resolve_scoped_case_insensitive_file(path: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(resolve_scoped_case_insensitive_with_kind(path)?
+        .and_then(|(p, is_file)| is_file.then_some(p)))
 }
 
 fn active_provider() -> Option<std::sync::Arc<dyn GameFsProvider>> {
@@ -165,6 +310,7 @@ mod imp {
 
     pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         if let Some(p) = active_provider() {
+            invalidate_scoped_path_cache();
             return p.write(path, bytes);
         }
         fs::write(path, bytes)
@@ -172,6 +318,7 @@ mod imp {
 
     pub fn create_dir_all(path: &Path) -> io::Result<()> {
         if let Some(p) = active_provider() {
+            invalidate_scoped_path_cache();
             return p.create_dir_all(path);
         }
         fs::create_dir_all(path)
@@ -179,6 +326,7 @@ mod imp {
 
     pub fn remove_file(path: &Path) -> io::Result<()> {
         if let Some(p) = active_provider() {
+            invalidate_scoped_path_cache();
             return p.remove_file(path);
         }
         fs::remove_file(path)
@@ -186,6 +334,7 @@ mod imp {
 
     pub fn remove_dir_all(path: &Path) -> io::Result<()> {
         if let Some(p) = active_provider() {
+            invalidate_scoped_path_cache();
             return p.remove_dir_all(path);
         }
         fs::remove_dir_all(path)

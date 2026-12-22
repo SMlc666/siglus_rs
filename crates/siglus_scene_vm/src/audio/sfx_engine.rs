@@ -584,13 +584,41 @@ impl SfxEngine {
         fade_in_ms: i64,
         ready_only: bool,
     ) -> Result<()> {
+        self.play_decoded_wav_shared_in_slot_with_options(
+            audio,
+            slot,
+            display_name,
+            std::sync::Arc::new(wav),
+            loop_flag,
+            fade_in_ms,
+            ready_only,
+        )
+    }
+
+    fn play_decoded_wav_shared_in_slot_with_options(
+        &mut self,
+        audio: &mut AudioHub,
+        slot: usize,
+        display_name: &str,
+        wav: std::sync::Arc<Vec<u8>>,
+        loop_flag: bool,
+        fade_in_ms: i64,
+        ready_only: bool,
+    ) -> Result<()> {
+        struct SharedWavBytes(std::sync::Arc<Vec<u8>>);
+        impl AsRef<[u8]> for SharedWavBytes {
+            fn as_ref(&self) -> &[u8] {
+                self.0.as_slice()
+            }
+        }
         if slot >= self.slots.len() {
             bail!("slot out of range: {slot}");
         }
         let duration_ms = wav_duration_ms(&wav).or(Some(2000));
         let sound = if audio.is_enabled() {
             Some(SlotSound::Static(
-                StaticSoundData::from_cursor(Cursor::new(wav)).context("kira: decode WAV bytes")?,
+                StaticSoundData::from_cursor(Cursor::new(SharedWavBytes(wav)))
+                    .context("kira: decode WAV bytes")?,
             ))
         } else {
             None
@@ -1259,7 +1287,7 @@ impl KoeEngine {
         let jitan_rate = jitan_rate.clamp(100, 400);
         let cache_key = (koe_no, jitan_rate);
         if let Some(wav) = self.decode_cache.get(&cache_key).cloned() {
-            self.finish_koe_start(audio, koe_no, current_append_dir, (*wav).clone())?;
+            self.finish_koe_start(audio, koe_no, current_append_dir, wav)?;
             return Ok(());
         }
 
@@ -1270,7 +1298,10 @@ impl KoeEngine {
             // Only the owner thread may use the host callback table. The
             // standalone worker below must never reopen a scoped path on disk.
             let wav = decode_koe_no_for_project(&self.inner.project_dir, koe_no)?;
-            let wav = crate::audio::jitan::convert_koe_wav(wav, jitan_rate)?;
+            let wav = std::sync::Arc::new(crate::audio::jitan::convert_koe_wav(wav, jitan_rate)?);
+            if self.decode_cache.len() < 24 {
+                self.decode_cache.insert(cache_key, std::sync::Arc::clone(&wav));
+            }
             self.finish_koe_start(audio, koe_no, current_append_dir, wav)?;
             return Ok(());
         }
@@ -1292,11 +1323,11 @@ impl KoeEngine {
         audio: &mut AudioHub,
         koe_no: i64,
         current_append_dir: &str,
-        wav: Vec<u8>,
+        wav: std::sync::Arc<Vec<u8>>,
     ) -> Result<()> {
         self.mouth_volume_table =
             load_koe_mouth_volume_table(&self.inner.project_dir, current_append_dir, koe_no)?;
-        self.inner.play_decoded_wav_in_slot_with_options(
+        self.inner.play_decoded_wav_shared_in_slot_with_options(
             audio,
             0,
             &format!("koe:{koe_no}"),
@@ -1324,9 +1355,10 @@ impl KoeEngine {
         let received = rx.try_recv();
         match received {
             Ok(Ok(wav)) => {
+                let wav = std::sync::Arc::new(wav);
                 if self.decode_cache.len() < 24 {
                     self.decode_cache
-                        .insert(cache_key, std::sync::Arc::new(wav.clone()));
+                        .insert(cache_key, std::sync::Arc::clone(&wav));
                 }
                 if let Err(err) = self.finish_koe_start(audio, koe_no, &append_dir, wav) {
                     log::warn!("koe async start failed koe_no={koe_no}: {err:#}");

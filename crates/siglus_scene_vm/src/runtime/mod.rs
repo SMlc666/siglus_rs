@@ -2687,11 +2687,11 @@ impl CommandContext {
             let ids = &self.ids;
             // C_elm_stage::{regist_button,button_event} gates every top-level
             // OBJECT by the destination slot's immutable is_use() flag.
-            let slot_use_by_stage = st.object_slot_use.clone();
-            let (object_lists, group_lists, embedded_by_stage) = (
+            let (object_lists, group_lists, embedded_by_stage, slot_use_by_stage) = (
                 &mut st.object_lists,
                 &mut st.group_lists,
                 &st.embedded_object_slots_by_stage,
+                &st.object_slot_use,
             );
 
             let mut stage_ids: Vec<i64> = object_lists.keys().copied().collect();
@@ -5018,7 +5018,7 @@ impl CommandContext {
 
     fn apply_object_event_animations(&mut self) {
         let wipe_active = self.globals.wipe.is_some();
-        let ids = self.ids.clone();
+        let ids = &self.ids;
         let gfx = &mut self.gfx;
         let images = &mut self.images;
         let layers = &mut self.layers;
@@ -5043,20 +5043,16 @@ impl CommandContext {
                 if stage_idx == TNM_STAGE_NEXT_I64 && !wipe_active {
                     continue;
                 }
-                let embedded_slots = st.embedded_object_slots_by_stage.get(&stage_idx).cloned();
-                let slot_use = st.object_slot_use.get(&stage_idx).cloned();
+                let embedded_slots = st.embedded_object_slots_by_stage.get(&stage_idx);
+                let slot_use = st.object_slot_use.get(&stage_idx);
                 let Some(objs) = st.object_lists.get_mut(&stage_idx) else {
                     continue;
                 };
                 for (obj_idx, obj) in objs.iter_mut().enumerate() {
-                    if embedded_slots
-                        .as_ref()
-                        .is_some_and(|slots| slots.contains(&obj_idx))
-                    {
+                    if embedded_slots.is_some_and(|slots| slots.contains(&obj_idx)) {
                         continue;
                     }
                     if !slot_use
-                        .as_ref()
                         .and_then(|flags| flags.get(obj_idx))
                         .copied()
                         .unwrap_or(true)
@@ -5064,7 +5060,7 @@ impl CommandContext {
                         continue;
                     }
                     apply_object_event_animations_recursive(
-                        &ids,
+                        ids,
                         gfx,
                         images,
                         layers,
@@ -8582,7 +8578,7 @@ impl CommandContext {
     fn build_render_list_pre_wipe(
         &mut self,
     ) -> (Vec<RenderSprite>, Vec<String>, HashSet<(LayerId, SpriteId)>) {
-        self.images.organize();
+        self.images.organize_periodic();
         self.layers.reset_runtime_effects();
         self.repair_missing_gfx_leaf_images();
         self.apply_object_masks();
@@ -8655,7 +8651,7 @@ impl CommandContext {
             let mut under = Vec::new();
             let mut current = Vec::new();
             let mut over = Vec::new();
-            for rs in pre_wipe_list.iter().cloned() {
+            for rs in pre_wipe_list {
                 match classify_wipe_partition(
                     &rs,
                     wipe_state.begin_layer,

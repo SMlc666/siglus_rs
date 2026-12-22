@@ -159,6 +159,7 @@ pub struct FontCache {
     project_dir: Option<PathBuf>,
     fallback_files: OnceLock<Vec<FallbackFontFile>>,
     glyph_fallbacks: Mutex<std::collections::HashMap<char, Option<(usize, usize)>>>,
+    raster_cache: Mutex<std::collections::HashMap<(char, u32), RasterGlyph>>,
 }
 
 #[derive(Debug)]
@@ -297,6 +298,7 @@ impl FontCache {
             project_dir: None,
             fallback_files: OnceLock::new(),
             glyph_fallbacks: Mutex::new(std::collections::HashMap::new()),
+            raster_cache: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -371,6 +373,7 @@ impl FontCache {
             self.resolved.clear();
             self.fallback_files = OnceLock::new();
             self.glyph_fallbacks = Mutex::new(std::collections::HashMap::new());
+            self.raster_cache = Mutex::new(std::collections::HashMap::new());
             self.project_dir = Some(project_dir.to_path_buf());
         }
         let normalized = normalize_font_name_for_match(requested_name.trim_start_matches('@'));
@@ -1678,7 +1681,7 @@ struct RasterGlyph {
     height: usize,
     xmin: i32,
     ymin: i32,
-    bitmap: Vec<u8>,
+    bitmap: std::sync::Arc<[u8]>,
 }
 
 fn positioned_glyph_origin(
@@ -1786,71 +1789,90 @@ fn rotate_raster_glyph_clockwise(src: RasterGlyph) -> RasterGlyph {
         height,
         xmin: 0,
         ymin: 0,
-        bitmap,
+        bitmap: bitmap.into(),
     }
 }
 
-fn rasterize_ab_glyph(font: ResolvedFonts<'_>, ch: char, font_px: f32) -> RasterGlyph {
-    let font = font.for_char(ch);
+fn rasterize_ab_glyph(fonts: ResolvedFonts<'_>, ch: char, font_px: f32) -> RasterGlyph {
+    const MAX_RASTER_CACHE_ENTRIES: usize = 2048;
+    let cache_key = (ch, font_px.to_bits());
+    if let Some(cache) = fonts.cache {
+        if let Ok(guard) = cache.raster_cache.lock() {
+            if let Some(hit) = guard.get(&cache_key) {
+                return hit.clone();
+            }
+        }
+    }
+
+    let font = fonts.for_char(ch);
     let scale = em_px_scale(font, font_px);
     let scaled = font.as_scaled(scale);
     let glyph_id = scaled.glyph_id(ch);
     let glyph = glyph_id.with_scale_and_position(scale, point(0.0, 0.0));
-    let Some(outlined) = scaled.outline_glyph(glyph) else {
-        return RasterGlyph {
+    let result = if let Some(outlined) = scaled.outline_glyph(glyph) {
+        let bounds = outlined.px_bounds();
+        let xmin = bounds.min.x.floor() as i32;
+        let ymin = bounds.min.y.floor() as i32;
+        let xmax = bounds.max.x.ceil() as i32;
+        let ymax = bounds.max.y.ceil() as i32;
+        let width = (xmax - xmin).max(0) as usize;
+        let height = (ymax - ymin).max(0) as usize;
+        if width == 0 || height == 0 {
+            RasterGlyph {
+                width: 0,
+                height: 0,
+                xmin,
+                ymin,
+                bitmap: std::sync::Arc::from([]),
+            }
+        } else {
+            let shifted_glyph =
+                glyph_id.with_scale_and_position(scale, point((-xmin) as f32, (-ymin) as f32));
+            if let Some(shifted) = scaled.outline_glyph(shifted_glyph) {
+                let mut bitmap = vec![0u8; width * height];
+                shifted.draw(|gx, gy, cov| {
+                    let x = gx as usize;
+                    let y = gy as usize;
+                    if x < width && y < height {
+                        bitmap[y * width + x] = gdi_gray8_alpha_from_coverage(cov);
+                    }
+                });
+                RasterGlyph {
+                    width,
+                    height,
+                    xmin,
+                    ymin,
+                    bitmap: bitmap.into(),
+                }
+            } else {
+                RasterGlyph {
+                    width: 0,
+                    height: 0,
+                    xmin,
+                    ymin,
+                    bitmap: std::sync::Arc::from([]),
+                }
+            }
+        }
+    } else {
+        RasterGlyph {
             width: 0,
             height: 0,
             xmin: 0,
             ymin: 0,
-            bitmap: Vec::new(),
-        };
-    };
-
-    let bounds = outlined.px_bounds();
-    let xmin = bounds.min.x.floor() as i32;
-    let ymin = bounds.min.y.floor() as i32;
-    let xmax = bounds.max.x.ceil() as i32;
-    let ymax = bounds.max.y.ceil() as i32;
-    let width = (xmax - xmin).max(0) as usize;
-    let height = (ymax - ymin).max(0) as usize;
-    if width == 0 || height == 0 {
-        return RasterGlyph {
-            width: 0,
-            height: 0,
-            xmin,
-            ymin,
-            bitmap: Vec::new(),
-        };
-    }
-
-    let shifted_glyph =
-        glyph_id.with_scale_and_position(scale, point((-xmin) as f32, (-ymin) as f32));
-    let Some(shifted) = scaled.outline_glyph(shifted_glyph) else {
-        return RasterGlyph {
-            width: 0,
-            height: 0,
-            xmin,
-            ymin,
-            bitmap: Vec::new(),
-        };
-    };
-
-    let mut bitmap = vec![0u8; width * height];
-    shifted.draw(|gx, gy, cov| {
-        let x = gx as usize;
-        let y = gy as usize;
-        if x < width && y < height {
-            bitmap[y * width + x] = gdi_gray8_alpha_from_coverage(cov);
+            bitmap: std::sync::Arc::from([]),
         }
-    });
+    };
 
-    RasterGlyph {
-        width,
-        height,
-        xmin,
-        ymin,
-        bitmap,
+    if let Some(cache) = fonts.cache {
+        if let Ok(mut guard) = cache.raster_cache.lock() {
+            if guard.len() >= MAX_RASTER_CACHE_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(cache_key, result.clone());
+        }
     }
+    result
 }
 
 fn render_mwnd_text_ab_glyph_rgba(

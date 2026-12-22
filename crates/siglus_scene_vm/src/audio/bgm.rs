@@ -246,6 +246,135 @@ fn parse_ovk_entries_from_bytes(bytes: &[u8]) -> Result<Vec<ovk::OvkEntry>> {
     Ok(entries)
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static OVK_TOC_CACHE: std::sync::Mutex<
+    std::collections::VecDeque<(PathBuf, u64, std::sync::Arc<Vec<ovk::OvkEntry>>)>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn load_ovk_toc_streamed(
+    path: &Path,
+    reader: &mut dyn game_fs::ReadSeek,
+    file_len: u64,
+) -> Result<std::sync::Arc<Vec<ovk::OvkEntry>>> {
+    if let Ok(guard) = OVK_TOC_CACHE.lock() {
+        if let Some((_, _, entries)) = guard
+            .iter()
+            .find(|(p, len, _)| *len == file_len && p.as_path() == path)
+        {
+            return Ok(std::sync::Arc::clone(entries));
+        }
+    }
+
+    if file_len < 4 {
+        bail!("OVK: header too small");
+    }
+    let mut hdr = [0u8; 4];
+    reader.read_exact(&mut hdr).context("read OVK entry count")?;
+    let count = u32::from_le_bytes(hdr) as usize;
+    if count == 0 {
+        bail!("OVK: zero entries");
+    }
+    let table_bytes_len = count
+        .checked_mul(16)
+        .ok_or_else(|| anyhow::anyhow!("OVK: entry table overflow"))?;
+    if 4u64.saturating_add(table_bytes_len as u64) > file_len {
+        bail!("OVK: entry table truncated");
+    }
+    let mut table = vec![0u8; table_bytes_len];
+    reader
+        .read_exact(&mut table)
+        .context("read OVK entry table")?;
+
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = i * 16;
+        let size = u32::from_le_bytes(table[off..off + 4].try_into().unwrap());
+        let offset = u32::from_le_bytes(table[off + 4..off + 8].try_into().unwrap());
+        let no = u32::from_le_bytes(table[off + 8..off + 12].try_into().unwrap());
+        let sample_count = u32::from_le_bytes(table[off + 12..off + 16].try_into().unwrap());
+        let end = (offset as u64).saturating_add(size as u64);
+        if size != 0 && end > file_len {
+            bail!(
+                "OVK entry[{i}] out of range: offset={} size={} len={}",
+                offset,
+                size,
+                file_len
+            );
+        }
+        entries.push(ovk::OvkEntry {
+            size,
+            offset,
+            no,
+            sample_count,
+        });
+    }
+    let entries = std::sync::Arc::new(entries);
+    if let Ok(mut guard) = OVK_TOC_CACHE.lock() {
+        if guard.len() >= 16 {
+            guard.pop_back();
+        }
+        guard.push_front((path.to_path_buf(), file_len, std::sync::Arc::clone(&entries)));
+    }
+    Ok(entries)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn extract_ovk_entry_streamed_by_idx(path: &Path, idx: usize) -> Result<Vec<u8>> {
+    use std::io::SeekFrom;
+    let file_len = game_fs::file_len(path)
+        .with_context(|| format!("stat OVK: {}", path.display()))?;
+    let mut reader = game_fs::open(path)
+        .with_context(|| format!("open OVK: {}", path.display()))?;
+    let entries = load_ovk_toc_streamed(path, reader.as_mut(), file_len)?;
+    let entry = entries.get(idx).copied().ok_or_else(|| {
+        anyhow::anyhow!(
+            "OVK entry out of range: idx={} entries={}",
+            idx,
+            entries.len()
+        )
+    })?;
+    if entry.size == 0 {
+        bail!("OVK entry[{idx}] has zero size");
+    }
+    reader
+        .seek(SeekFrom::Start(entry.offset as u64))
+        .context("seek OVK entry")?;
+    let mut out = vec![0u8; entry.size as usize];
+    reader.read_exact(&mut out).context("read OVK entry")?;
+    Ok(out)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn extract_ovk_entry_streamed_by_no(path: &Path, entry_no: u32) -> Result<Vec<u8>> {
+    use std::io::SeekFrom;
+    let file_len = game_fs::file_len(path)
+        .with_context(|| format!("stat OVK: {}", path.display()))?;
+    let mut reader = game_fs::open(path)
+        .with_context(|| format!("open OVK: {}", path.display()))?;
+    let entries = load_ovk_toc_streamed(path, reader.as_mut(), file_len)?;
+    let entry = entries
+        .iter()
+        .find(|e| e.no == entry_no)
+        .copied()
+        .with_context(|| {
+            format!(
+                "OVK entry not found: no={} file={}",
+                entry_no,
+                path.display()
+            )
+        })?;
+    if entry.size == 0 {
+        bail!("OVK entry(no={entry_no}) has zero size");
+    }
+    reader
+        .seek(SeekFrom::Start(entry.offset as u64))
+        .context("seek OVK entry")?;
+    let mut out = vec![0u8; entry.size as usize];
+    reader.read_exact(&mut out).context("read OVK entry")?;
+    Ok(out)
+}
+
 fn extract_ovk_entry_from_bytes(bytes: &[u8], idx: usize) -> Result<Vec<u8>> {
     let entries = parse_ovk_entries_from_bytes(bytes)?;
     let entry = entries.get(idx).copied().ok_or_else(|| {
@@ -460,9 +589,8 @@ pub fn decode_bgm_to_wav_bytes(
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
                 if game_fs::scoped_provider_active() {
-                    let bytes = read_audio_container_bytes(input)?;
                     let ogg =
-                        extract_ovk_entry_from_bytes(&bytes, idx).context("extract OVK entry")?;
+                        extract_ovk_entry_streamed_by_idx(input, idx).context("extract OVK entry")?;
                     let wav_bytes =
                         siglus_assets::vorbis::decode_ogg_vorbis_reader_to_wav(Cursor::new(ogg))
                             .context("decode OVK(entry) -> WAV")?;
@@ -588,19 +716,7 @@ pub fn decode_ovk_entry_by_no_to_wav_bytes(
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         if game_fs::scoped_provider_active() {
-            let bytes = read_audio_container_bytes(input)?;
-            let entries = parse_ovk_entries_from_bytes(&bytes)?;
-            let idx = entries
-                .iter()
-                .position(|e| e.no == entry_no)
-                .with_context(|| {
-                    format!(
-                        "OVK entry not found: no={} file={}",
-                        entry_no,
-                        input.display()
-                    )
-                })?;
-            let ogg = extract_ovk_entry_from_bytes(&bytes, idx)?;
+            let ogg = extract_ovk_entry_streamed_by_no(input, entry_no)?;
             let wav_bytes =
                 siglus_assets::vorbis::decode_ogg_vorbis_reader_to_wav(Cursor::new(ogg))
                     .with_context(|| format!("decode OVK(entry no={entry_no}) -> WAV"))?;
@@ -661,9 +777,8 @@ pub fn extract_ogg_bytes(
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
                 if game_fs::scoped_provider_active() {
-                    let bytes = read_audio_container_bytes(input)?;
                     let ogg =
-                        extract_ovk_entry_from_bytes(&bytes, idx).context("extract OVK entry")?;
+                        extract_ovk_entry_streamed_by_idx(input, idx).context("extract OVK entry")?;
                     return Ok((ogg, format!("OVK:{}[{}]", input.display(), idx)));
                 }
                 let pack = ovk::OvkPack::open(input)
