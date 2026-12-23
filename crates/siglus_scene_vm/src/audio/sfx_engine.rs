@@ -1,8 +1,8 @@
 use crate::platform_time::{Duration, Instant};
-use std::collections::HashMap;
-#[cfg(any(feature="nfs", feature="smb"))]
+#[cfg(any(feature = "nfs", feature = "smb"))]
 use game_network::fs;
-#[cfg(not(any(feature="nfs", feature="smb")))]
+use std::collections::{HashMap, VecDeque};
+#[cfg(not(any(feature = "nfs", feature = "smb")))]
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1215,8 +1215,12 @@ fn load_koe_mouth_volume_table(
         .collect()
 }
 
+type KoeCacheKey = (i64, u16);
+const KOE_CACHE_ENTRIES: usize = 24;
+const KOE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 type PendingKoeDecode = (
-    (i64, u16),
+    KoeCacheKey,
     String,
     std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
 );
@@ -1231,16 +1235,45 @@ pub struct KoeEngine {
     /// Asynchronous decode in flight: the voice is decoded on a worker thread
     /// so a 300ms Vorbis decode never freezes the frame loop.
     pending_decode: Option<PendingKoeDecode>,
-    /// Decoded/JITAN-converted voice cache keyed by (koe_no, jitan_rate).
-    /// The original re-runs JITAN when the configured rate changes.
-    decode_cache: HashMap<(i64, u16), std::sync::Arc<Vec<u8>>>,
+    /// Most recently used decoded/JITAN-converted voices (front first).
+    /// Keep the rate in the key: changing it requires a different conversion.
+    decode_cache: VecDeque<(KoeCacheKey, std::sync::Arc<Vec<u8>>)>,
 }
 
 impl KoeEngine {
     /// HUD-only accounting for decoded voice data retained by the KOE cache.
     pub fn debug_cache_memory(&self) -> (usize, usize) {
-        let bytes = self.decode_cache.values().map(|wav| wav.len()).sum();
+        let bytes = self.decode_cache.iter().map(|(_, wav)| wav.len()).sum();
         (bytes, self.decode_cache.len())
+    }
+
+    fn cached_wav(&mut self, key: KoeCacheKey) -> Option<std::sync::Arc<Vec<u8>>> {
+        let index = self.decode_cache.iter().position(|(k, _)| *k == key)?;
+        let entry = self.decode_cache.remove(index)?;
+        let wav = std::sync::Arc::clone(&entry.1);
+        self.decode_cache.push_front(entry);
+        Some(wav)
+    }
+
+    fn remember_wav(&mut self, key: KoeCacheKey, wav: &std::sync::Arc<Vec<u8>>) {
+        let capacity = wav.capacity();
+        if capacity > KOE_CACHE_BYTES {
+            return;
+        }
+        self.decode_cache.retain(|(k, _)| *k != key);
+        let mut total: usize = self
+            .decode_cache
+            .iter()
+            .map(|(_, kept)| kept.capacity())
+            .sum();
+        while self.decode_cache.len() >= KOE_CACHE_ENTRIES || total > KOE_CACHE_BYTES - capacity {
+            let Some((_, cold)) = self.decode_cache.pop_back() else {
+                break;
+            };
+            total -= cold.capacity();
+        }
+        self.decode_cache
+            .push_front((key, std::sync::Arc::clone(wav)));
     }
 
     pub fn new(project_dir: PathBuf) -> Self {
@@ -1251,7 +1284,7 @@ impl KoeEngine {
             current_koe_no: -1,
             mouth_volume_table: Vec::new(),
             pending_decode: None,
-            decode_cache: HashMap::new(),
+            decode_cache: VecDeque::new(),
         }
     }
 
@@ -1286,7 +1319,7 @@ impl KoeEngine {
         // the converter clamp also matches loaded/legacy config values.
         let jitan_rate = jitan_rate.clamp(100, 400);
         let cache_key = (koe_no, jitan_rate);
-        if let Some(wav) = self.decode_cache.get(&cache_key).cloned() {
+        if let Some(wav) = self.cached_wav(cache_key) {
             self.finish_koe_start(audio, koe_no, current_append_dir, wav)?;
             return Ok(());
         }
@@ -1299,9 +1332,7 @@ impl KoeEngine {
             // standalone worker below must never reopen a scoped path on disk.
             let wav = decode_koe_no_for_project(&self.inner.project_dir, koe_no)?;
             let wav = std::sync::Arc::new(crate::audio::jitan::convert_koe_wav(wav, jitan_rate)?);
-            if self.decode_cache.len() < 24 {
-                self.decode_cache.insert(cache_key, std::sync::Arc::clone(&wav));
-            }
+            self.remember_wav(cache_key, &wav);
             self.finish_koe_start(audio, koe_no, current_append_dir, wav)?;
             return Ok(());
         }
@@ -1356,10 +1387,7 @@ impl KoeEngine {
         match received {
             Ok(Ok(wav)) => {
                 let wav = std::sync::Arc::new(wav);
-                if self.decode_cache.len() < 24 {
-                    self.decode_cache
-                        .insert(cache_key, std::sync::Arc::clone(&wav));
-                }
+                self.remember_wav(cache_key, &wav);
                 if let Err(err) = self.finish_koe_start(audio, koe_no, &append_dir, wav) {
                     log::warn!("koe async start failed koe_no={koe_no}: {err:#}");
                 }
@@ -1416,6 +1444,48 @@ impl KoeEngine {
         fade_ms: i64,
     ) -> Result<()> {
         self.inner.set_volume_raw_fade(audio, volume_raw, fade_ms)
+    }
+}
+
+#[cfg(test)]
+mod koe_cache_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn decoded_koe_cache_evicts_the_oldest_untouched_rate_key() {
+        let mut koe = KoeEngine::new(PathBuf::new());
+        let wav = Arc::new(vec![0u8; 16]);
+        for no in 0..KOE_CACHE_ENTRIES as i64 {
+            koe.remember_wav((no, 100), &wav);
+        }
+        assert!(koe.cached_wav((0, 100)).is_some());
+        koe.remember_wav((0, 150), &wav);
+        assert!(koe.cached_wav((1, 100)).is_none());
+        assert!(koe.cached_wav((0, 100)).is_some());
+        assert!(koe.cached_wav((0, 150)).is_some());
+        assert_eq!(koe.decode_cache.len(), KOE_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn decoded_koe_cache_respects_wav_capacity_without_stopping_owner() {
+        let mut koe = KoeEngine::new(PathBuf::new());
+        let held = Arc::new(Vec::with_capacity(KOE_CACHE_BYTES / 2 + 1));
+        koe.remember_wav((1, 100), &held);
+        assert_eq!(Arc::strong_count(&held), 2);
+        koe.remember_wav(
+            (2, 100),
+            &Arc::new(Vec::with_capacity(KOE_CACHE_BYTES / 2 + 1)),
+        );
+        assert!(koe.cached_wav((1, 100)).is_none());
+        assert_eq!(Arc::strong_count(&held), 1);
+
+        let oversized = Arc::new(Vec::with_capacity(KOE_CACHE_BYTES + 1));
+        koe.remember_wav((3, 100), &oversized);
+        assert!(koe.cached_wav((3, 100)).is_none());
+        assert!(koe.cached_wav((2, 100)).is_some());
+        let retained: usize = koe.decode_cache.iter().map(|(_, wav)| wav.capacity()).sum();
+        assert!(retained <= KOE_CACHE_BYTES);
     }
 }
 
