@@ -833,16 +833,18 @@ impl ImageManager {
             frame_index,
         };
 
+        let is_g00 = resolved
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("g00"));
         if let Some(id) = self.key_to_id.get(&key).and_then(WeakImageHandle::upgrade) {
+            if is_g00 {
+                self.keep_recent_album(&id.album);
+            }
             return Ok(id);
         }
 
-        let ext = resolved
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext == "g00" {
+        if is_g00 {
             // C_tnm_d3d_resource_manager::create_album_from_g00() loads and
             // caches the complete album once. GAN then only changes PATNO.
             // Do the same here: the first requested cut decodes the G00 once
@@ -1191,6 +1193,53 @@ mod composed_g00_tests {
         assert!(images.key_to_id.is_empty());
         assert!(images.g00_album_to_ids.is_empty());
         assert!(images.images.is_empty());
+    }
+
+    #[test]
+    fn cached_bg_path_refreshes_album_recency_under_pressure() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "siglus-image-path-recency-{}-{stamp}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(dir.0.join("bg")).unwrap();
+        // Type 0, 1x1, one literal BGR pixel.
+        std::fs::write(
+            dir.0.join("bg/backdrop.g00"),
+            [0, 1, 0, 1, 0, 12, 0, 0, 0, 4, 0, 0, 0, 1, 10, 20, 30],
+        )
+        .unwrap();
+
+        for refresh in [false, true] {
+            let mut images = ImageManager::new(dir.0.clone());
+            let first = images.load_bg("backdrop").unwrap();
+            let key = first.key();
+            for _ in 0..RECENT_ALBUMS - 1 {
+                let filler = images.insert_album(vec![Arc::new(pixel())]);
+                images.keep_recent_album(&filler);
+            }
+            if refresh {
+                assert_eq!(images.load_bg("backdrop").unwrap(), first);
+            }
+            let newest = images.insert_album(vec![Arc::new(pixel())]);
+            images.keep_recent_album(&newest);
+            assert_eq!(images.recent_albums.len(), RECENT_ALBUMS);
+            drop(first);
+            images.organize();
+            assert_eq!(images.image_handle(key).is_some(), refresh);
+            let reloaded = images.load_bg("backdrop").unwrap();
+            assert_eq!(reloaded.key() == key, refresh);
+            assert_eq!(images.get(&reloaded).unwrap().rgba, vec![30, 20, 10, 255]);
+        }
     }
 
     #[test]
