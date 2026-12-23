@@ -381,6 +381,13 @@ impl FontCache {
             return true;
         }
 
+        // Raster keys contain only the scalar and size, so they belong to
+        // the previously selected face. Keep resolved font files and fallback
+        // lookups; only the rasterized outlines need to change with the face.
+        if let Ok(rasters) = self.raster_cache.get_mut() {
+            rasters.clear();
+        }
+
         if let Some((font, path, face, em_ascent_ratio)) = self.resolved.get(&normalized) {
             self.font = Some(font.clone());
             self.loaded_from = path.clone();
@@ -3125,6 +3132,10 @@ mod fallback_tests {
     }
 
     fn primary_font_bytes() -> Vec<u8> {
+        primary_font_bytes_with_a_outline('A')
+    }
+
+    fn primary_font_bytes_with_a_outline(outline: char) -> Vec<u8> {
         let full = FontArc::from(FontRef::try_from_slice(DEFAULT_FONT_BYTES).unwrap());
         assert_ne!(full.glyph_id('中').0, 0);
         // Reuse the repository font's outlines, with a synthetic cmap exposing
@@ -3144,7 +3155,7 @@ mod fallback_tests {
         cmap.extend_from_slice(&12u32.to_be_bytes());
         cmap.extend_from_slice(&12u16.to_be_bytes());
         cmap.extend_from_slice(&0u16.to_be_bytes());
-        for value in [28u32, 0, 1, 65, 65, full.glyph_id('A').0 as u32] {
+        for value in [28u32, 0, 1, 65, 65, full.glyph_id(outline).0 as u32] {
             cmap.extend_from_slice(&value.to_be_bytes());
         }
         bytes[offset..offset + cmap.len()].copy_from_slice(&cmap);
@@ -3219,6 +3230,62 @@ mod fallback_tests {
         assert_eq!(cache.loaded_from(), Some(second_path.as_path()));
         assert!(cache.load_for_project_named(&first.0, "unavailable-font-family"));
         assert_eq!(cache.loaded_from(), Some(first_path.as_path()));
+    }
+
+    #[test]
+    fn switched_face_does_not_reuse_prior_raster_and_alias_keeps_current() {
+        let project = FontProject::new();
+        let mut cache = FontCache::new();
+        assert!(cache.load_for_project(&project.0));
+        let prior = rasterize_ab_glyph(cache.resolved_fonts().unwrap(), 'A', 38.0);
+
+        // Use a different known outline for the same text scalar. A resolved
+        // alias drives the normal selection path without any external fixture.
+        let alternate = FontArc::try_from_vec(primary_font_bytes_with_a_outline('B')).unwrap();
+        let expected = rasterize_ab_glyph(
+            ResolvedFonts {
+                primary: &alternate,
+                cache: None,
+            },
+            'A',
+            38.0,
+        );
+        assert_ne!(prior.bitmap, expected.bitmap);
+        cache.resolved.insert(
+            "syntheticalternate".into(),
+            (
+                alternate,
+                Some(PathBuf::from("test:alternate")),
+                0,
+                cache.em_ascent_ratio,
+            ),
+        );
+
+        assert!(cache.load_for_project_named(&project.0, "SyntheticAlternate"));
+        let switched = rasterize_ab_glyph(cache.resolved_fonts().unwrap(), 'A', 38.0);
+        assert_eq!(switched.bitmap, expected.bitmap);
+        assert_eq!(
+            (
+                switched.width,
+                switched.height,
+                switched.xmin,
+                switched.ymin
+            ),
+            (
+                expected.width,
+                expected.height,
+                expected.xmin,
+                expected.ymin
+            )
+        );
+
+        assert!(cache.load_for_project_named(&project.0, "@SyntheticAlternate"));
+        let alias = rasterize_ab_glyph(cache.resolved_fonts().unwrap(), 'A', 38.0);
+        assert!(std::sync::Arc::ptr_eq(&switched.bitmap, &alias.bitmap));
+
+        assert!(cache.load_for_project(&project.0));
+        let returned = rasterize_ab_glyph(cache.resolved_fonts().unwrap(), 'A', 38.0);
+        assert_eq!(returned.bitmap, prior.bitmap);
     }
 
     #[test]
