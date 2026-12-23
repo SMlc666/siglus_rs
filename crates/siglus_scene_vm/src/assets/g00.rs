@@ -148,28 +148,30 @@ pub fn decode_g00(data: &[u8]) -> Result<DecodedG00> {
                 );
             }
 
-            let palette = &raw[2..indices_off];
             let indices = &raw[indices_off..indices_end];
-            let rgba_len = pixel_count
+            pixel_count
                 .checked_mul(4)
                 .context("type1 RGBA size overflow")?;
-            let mut rgba = Vec::with_capacity(rgba_len);
-            for &index in indices {
-                let index = index as usize;
-                if index >= pal_cnt {
-                    bail!(
-                        "type1 palette index out of range: index={} palette_count={}",
-                        index,
-                        pal_cnt
-                    );
-                }
-                let base = index * 4;
-                let b = palette[base];
-                let g = palette[base + 1];
-                let r = palette[base + 2];
-                let a = palette[base + 3];
-                rgba.extend_from_slice(&[r, g, b, a]);
+            // Every index is a byte, even when a file supplies a larger palette.
+            let mut palette = [[0; 4]; 256];
+            if pal_cnt < palette.len()
+                && let Some(&index) = indices.iter().find(|&&index| (index as usize) >= pal_cnt)
+            {
+                bail!(
+                    "type1 palette index out of range: index={} palette_count={}",
+                    index,
+                    pal_cnt
+                );
             }
+            let (entries, _) = raw[2..indices_off].as_chunks::<4>();
+            for (dst, &[b, g, r, a]) in palette.iter_mut().zip(entries) {
+                *dst = [r, g, b, a];
+            }
+            let rgba = indices
+                .iter()
+                .map(|&index| palette[index as usize])
+                .collect::<Vec<[u8; 4]>>()
+                .into_flattened();
 
             Ok(DecodedG00 {
                 kind,
@@ -420,6 +422,13 @@ fn lzss_decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
         }
         let mut flags = src[s];
         s += 1;
+        // Preserve the original parser for incomplete literal groups.
+        if flags == 0xFF && src.len() - s >= 8 && dst.len() - d >= 8 {
+            dst[d..d + 8].copy_from_slice(&src[s..s + 8]);
+            s += 8;
+            d += 8;
+            continue;
+        }
         for _ in 0..8 {
             if d >= dst.len() {
                 break;
@@ -445,7 +454,26 @@ fn lzss_decompress(src: &[u8], dst: &mut [u8]) -> Result<()> {
                 if d < offset {
                     bail!("lzss backref before start: d={d} offset={offset}");
                 }
-                copy_lzss_match(dst, &mut d, offset, count);
+                // Clamp the last match just as the generic forward copy does.
+                let length = count.min(dst.len() - d);
+                let end = d + length;
+                if offset >= length {
+                    let start = d - offset;
+                    dst.copy_within(start..start + length, d);
+                    d = end;
+                } else if offset == 1 {
+                    let byte = dst[d - 1];
+                    dst[d..end].fill(byte);
+                    d = end;
+                } else if offset == 4 {
+                    let pattern = [dst[d - 4], dst[d - 3], dst[d - 2], dst[d - 1]];
+                    let (pixels, tail) = dst[d..end].as_chunks_mut::<4>();
+                    pixels.fill(pattern);
+                    tail.copy_from_slice(&pattern[..tail.len()]);
+                    d = end;
+                } else {
+                    copy_lzss_match(dst, &mut d, offset, count);
+                }
             }
             flags >>= 1;
         }
@@ -543,6 +571,43 @@ mod lzss_fast_path_tests {
                 assert_eq!(actual, expected, "offset={offset} count={count}");
             }
         }
+    }
+
+    #[test]
+    fn type2_full_group_handles_nonoverlap_overlap_and_clipped_last_match() {
+        // Eight literals, then offset/count 8/4, 4/17, and 1/17.
+        let input = [0xFF, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0x82, 0, 0x4F, 0, 0x1F, 0];
+        let mut out = [0u8; 34];
+        lzss_decompress(&input, &mut out).unwrap();
+        let mut expected = vec![1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4];
+        expected.extend((0..17).map(|at| 1 + at % 4));
+        expected.extend([1; 5]);
+        assert_eq!(out.as_slice(), expected.as_slice());
+
+        let mut tail = [0u8; 7];
+        lzss_decompress(&input, &mut tail).unwrap();
+        assert_eq!(tail, [1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn type2_keeps_truncated_groups_and_invalid_offset_diagnostics() {
+        let mut out = [0u8; 9];
+        let truncated = lzss_decompress(&[0xFF, 1, 2, 3], &mut out).unwrap_err();
+        assert_eq!(
+            truncated.to_string(),
+            "lzss_decompress did not fill output: wrote 3 of 9"
+        );
+        assert_eq!(out, [1, 2, 3, 0, 0, 0, 0, 0, 0]);
+
+        let zero = lzss_decompress(&[0, 0, 0], &mut out).unwrap_err();
+        assert_eq!(zero.to_string(), "lzss offset=0");
+        let before = lzss_decompress(&[0, 0x4F, 0], &mut out).unwrap_err();
+        assert_eq!(before.to_string(), "lzss backref before start: d=0 offset=4");
+        let half_word = lzss_decompress(&[0, 0x1F], &mut out).unwrap_err();
+        assert_eq!(
+            half_word.to_string(),
+            "lzss_decompress did not fill output: wrote 0 of 9"
+        );
     }
 
     #[test]
@@ -759,6 +824,33 @@ mod original_g00_layout_tests {
         let decoded = decode_g00(&literal_type1_g00(2, 1, &raw)).unwrap();
         assert_eq!(decoded.frames.len(), 1);
         assert_eq!(decoded.frames[0].rgba, vec![70, 60, 50, 80, 30, 20, 10, 40]);
+    }
+
+    #[test]
+    fn type1_keeps_byte_index_255_with_large_palettes_and_preserves_zero_alpha_rgb() {
+        for count in [256u16, 300] {
+            let mut raw = count.to_le_bytes().to_vec();
+            for i in 0..count {
+                raw.extend_from_slice(&[i as u8, 17, 37, 0]);
+            }
+            raw.extend_from_slice(&[255, 0, 128]);
+            let decoded = decode_g00(&literal_type1_g00(3, 1, &raw)).unwrap();
+            assert_eq!(decoded.original_sizes, vec![(3, 1)]);
+            assert_eq!(
+                decoded.frames[0].rgba,
+                [37, 17, 255, 0, 37, 17, 0, 0, 37, 17, 128, 0],
+            );
+        }
+    }
+
+    #[test]
+    fn type1_still_rejects_the_first_invalid_index_in_a_short_palette() {
+        let raw = [2, 0, 10, 20, 30, 40, 50, 60, 70, 80, 1, 2, 255];
+        let error = decode_g00(&literal_type1_g00(3, 1, &raw)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "type1 palette index out of range: index=2 palette_count=2",
+        );
     }
 
     #[test]
