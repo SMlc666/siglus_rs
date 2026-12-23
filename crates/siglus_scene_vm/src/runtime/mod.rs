@@ -13,9 +13,11 @@ pub mod input;
 pub mod opcode;
 
 pub use opcode::OpCode;
+mod decide_observation;
 pub mod game_display_info;
 pub mod game_title;
 pub mod gan;
+pub use decide_observation::{DecideAction, DecideWait, DecidedWait};
 pub mod globals;
 pub mod int_event;
 pub mod native_ui;
@@ -450,6 +452,7 @@ pub struct CommandContext {
 
     /// VM blocking state (WAIT / WAIT_KEY).
     pub wait: wait::VmWait,
+    decide_input: decide_observation::DecideInputLedger,
 
     /// Cooperative proc boundary generation. Form handlers bump this when they
     /// perform an original-engine proc switch/push.
@@ -1640,6 +1643,7 @@ impl CommandContext {
             pending_cursor_position: None,
             controller: Default::default(),
             wait: wait::VmWait::default(),
+            decide_input: decide_observation::DecideInputLedger::default(),
             proc_generation: 0,
             last_proc_kind: ProcKind::Script,
             net: net::TnmNet::default(),
@@ -3920,18 +3924,34 @@ impl CommandContext {
     }
 
     pub fn on_key_up(&mut self, k: input::VmKey) {
+        self.take_decide_enter_release(k, false);
+        self.dispatch_key_up(k, None);
+    }
+
+    /// Deliver the ordinary release and attest only a directly consumed
+    /// KEYLIST wait. A compatibility action or an enqueue is not a receipt.
+    pub fn on_key_up_observed(&mut self, k: input::VmKey) -> Option<DecidedWait> {
+        let expected = self.take_decide_enter_release(k, true);
+        self.dispatch_key_up(k, expected)
+    }
+
+    fn dispatch_key_up(
+        &mut self,
+        k: input::VmKey,
+        expected: Option<DecidedWait>,
+    ) -> Option<DecidedWait> {
         if self.controller.keyboard_event(k, false) {
-            return;
+            return None;
         }
         self.cancel_pending_editbox_composition();
         if self.is_vm_key_disabled(k) {
-            return;
+            return None;
         }
         self.input.on_key_up(k);
         if self.editbox_accepts_keyboard_input()
             && !matches!(k, input::VmKey::F(_) | input::VmKey::Other(_))
         {
-            return;
+            return None;
         }
         if self.globals.syscom.hide_mwnd.onoff
             && matches!(
@@ -3940,7 +3960,7 @@ impl CommandContext {
             )
         {
             self.globals.syscom.hide_mwnd.onoff = false;
-            return;
+            return None;
         }
         if let Some(vk) = input::vmkey_to_vk_code(k) {
             match k {
@@ -3950,15 +3970,15 @@ impl CommandContext {
                     // revealed.  The helper itself requires DOWN_UP only for
                     // the still-revealing path.
                     if self.process_script_skip_trigger_decide(vk) {
-                        return;
+                        return None;
                     }
                     if self.input.vk_down_up_stock(vk) {
                         if self.notify_movie_wait_down_up(1) {
-                            return;
+                            return None;
                         }
                         if !self.advance_message_wait(true) {
                             // TNM_PROC_TYPE_KEY_WAIT consumes DECIDE down-up.
-                            self.notify_wait_key();
+                            return self.notify_decide_release(expected);
                         }
                     }
                 }
@@ -3968,6 +3988,7 @@ impl CommandContext {
                 _ => {}
             }
         }
+        None
     }
 
     pub fn on_text_input(&mut self, text: &str) {
@@ -4261,6 +4282,26 @@ impl CommandContext {
     }
 
     pub fn on_mouse_up(&mut self, b: input::VmMouseButton) {
+        self.take_decide_pointer_release(b, false);
+        self.dispatch_mouse_up(b, None);
+    }
+
+    /// Deliver the normal pointer release; observe only the hard wait's
+    /// actual consumption after the existing UI and skip handlers.
+    pub fn on_mouse_up_observed(
+        &mut self,
+        b: input::VmMouseButton,
+        position_valid: bool,
+    ) -> Option<DecidedWait> {
+        let expected = self.take_decide_pointer_release(b, position_valid);
+        self.dispatch_mouse_up(b, expected)
+    }
+
+    fn dispatch_mouse_up(
+        &mut self,
+        b: input::VmMouseButton,
+        expected: Option<DecidedWait>,
+    ) -> Option<DecidedWait> {
         if sg_input_trace_enabled() {
             eprintln!(
                 "[SG_DEBUG][INPUT] mouse_up {:?} at=({}, {})",
@@ -4269,13 +4310,13 @@ impl CommandContext {
         }
         self.input.on_mouse_up(b);
         if self.finish_editbox_mouse_up(b) {
-            return;
+            return None;
         }
         if self.handle_msg_back_mouse_up(b) {
-            return;
+            return None;
         }
         if self.handle_selbtn_mouse_up(b) {
-            return;
+            return None;
         }
         let left_down_up =
             matches!(b, input::VmMouseButton::Left) && self.input.vk_down_up_stock(0x01);
@@ -4289,27 +4330,28 @@ impl CommandContext {
             false
         };
         if movie_skipped {
-            return;
+            return None;
         }
         if right_down_up {
             if std::mem::take(&mut self.suppress_next_right_syscom_open) {
-                return;
+                return None;
             }
             if self.open_syscom_menu_from_cancel_key() {
-                return;
+                return None;
             }
         }
         let handled_button = self.handle_object_button_mouse_up(b);
         if handled_button {
-            return;
+            return None;
         }
         if matches!(b, input::VmMouseButton::Left) && self.process_script_skip_trigger_decide(0x01)
         {
-            return;
+            return None;
         }
         if left_down_up && !self.advance_message_wait(true) {
-            self.notify_wait_key();
+            return self.notify_decide_release(expected);
         }
+        None
     }
 
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {

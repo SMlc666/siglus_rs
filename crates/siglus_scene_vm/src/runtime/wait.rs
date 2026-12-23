@@ -926,6 +926,7 @@ pub struct VmWait {
     group_selection: Option<(u32, i64, usize)>,
     /// TNM_PROC_TYPE_KEY_WAIT created by KEYLIST.WAIT/WAIT_FORCE.
     generic_key_wait: bool,
+    generic_key_wait_generation: u64,
     generic_key_wait_skip_disabled: bool,
     /// TNM_PROC_TYPE_MESSAGE_WAIT: block only until the typewriter has
     /// revealed the complete message.  This is deliberately distinct from
@@ -1098,6 +1099,7 @@ impl VmWait {
         // WAIT_FORCE sets C_tnm_proc::skip_disable_flag, so it remains blocked.
         if skipping && self.generic_key_wait && !self.generic_key_wait_skip_disabled {
             self.generic_key_wait = false;
+            self.generic_key_wait_generation = 0;
             self.generic_key_wait_skip_disabled = false;
             self.waiting_for_key = false;
         }
@@ -1506,7 +1508,26 @@ impl VmWait {
         self.mark_block_request();
         self.waiting_for_key = true;
         self.generic_key_wait = true;
+        self.generic_key_wait_generation = 0;
         self.generic_key_wait_skip_disabled = skip_disabled;
+    }
+
+    pub(super) fn stamp_decide_wait(&mut self, generation: u64) {
+        self.generic_key_wait_generation = generation;
+    }
+
+    /// The plain KEYLIST.WAIT/WAIT_FORCE blocker, with no independent
+    /// process that could make this look ready or resume by itself.
+    pub(super) fn exclusive_hard_decide_generation(&self) -> Option<u64> {
+        (self.generic_key_wait
+            && self.generic_key_wait_generation != 0
+            && self.waiting_for_key
+            && !self.message_key_wait
+            && !self.selbtn
+            && self.group_selection.is_none()
+            && !self.system_modal
+            && !self.needs_continuous_frame())
+        .then_some(self.generic_key_wait_generation)
     }
 
     pub fn waiting_for_key(&self) -> bool {
@@ -1891,6 +1912,7 @@ impl VmWait {
         let wipe_skipped = self.wipe && self.wipe_key_skip;
         self.waiting_for_key = false;
         self.generic_key_wait = false;
+        self.generic_key_wait_generation = 0;
         self.generic_key_wait_skip_disabled = false;
         // C++ TIMEWAIT_KEY, event WAIT_KEY, and MOV/OBJECT movie waits are
         // not skipped by arbitrary key-down/mouse-down input here. They
@@ -2037,6 +2059,7 @@ impl VmWait {
         self.mwnd_animation_wait = false;
         self.waiting_for_key = false;
         self.generic_key_wait = false;
+        self.generic_key_wait_generation = 0;
         self.generic_key_wait_skip_disabled = false;
         self.message_reveal = false;
         self.message_key_after_reveal = false;
@@ -2066,6 +2089,7 @@ impl VmWait {
 
 #[cfg(test)]
 mod audio_wait_parity_tests {
+
     use super::*;
     use std::path::PathBuf;
 
