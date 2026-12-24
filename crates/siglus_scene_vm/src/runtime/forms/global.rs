@@ -900,6 +900,11 @@ fn prepare_stage_btnselitems_from_state(
     stage_idx: i64,
     state: &mut crate::runtime::globals::BtnSelectRuntimeState,
 ) {
+    if stage_idx == TNM_STAGE_FRONT_SELBTN {
+        // READY and save restoration can rebuild the front owner without
+        // beginning another SELBTN wait.
+        ctx.retire_observed_selbtn_wait();
+    }
     clear_existing_stage_btnselitems(ctx, stage_idx);
     let template_no = state.template_no.max(0) as usize;
     let tmpl = ctx
@@ -1157,7 +1162,7 @@ fn dispatch_selbtn_command(ctx: &mut CommandContext, form_id: u32, args: &[Value
         ctx.request_read_flag_no_for_selbtn();
         // C++ pushes TNM_PROC_TYPE_SEL_BTN here. It is released only by
         // C_elm_btn_select::is_processing(), not by generic key/message waits.
-        ctx.wait.wait_selbtn();
+        ctx.start_observed_selbtn_wait();
     }
     Ok(true)
 }

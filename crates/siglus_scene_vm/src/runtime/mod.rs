@@ -17,7 +17,9 @@ mod decide_observation;
 pub mod game_display_info;
 pub mod game_title;
 pub mod gan;
+mod selbtn_observation;
 pub use decide_observation::{DecideAction, DecideWait, DecidedWait};
+pub use selbtn_observation::{PointerReceipt, SelbtnChoice, SelbtnWait, SelectedChoice};
 pub mod globals;
 pub mod int_event;
 pub mod native_ui;
@@ -453,6 +455,7 @@ pub struct CommandContext {
     /// VM blocking state (WAIT / WAIT_KEY).
     pub wait: wait::VmWait,
     decide_input: decide_observation::DecideInputLedger,
+    selbtn_input: selbtn_observation::SelbtnInputLedger,
 
     /// Cooperative proc boundary generation. Form handlers bump this when they
     /// perform an original-engine proc switch/push.
@@ -673,6 +676,7 @@ impl CommandContext {
     }
 
     pub(crate) fn on_joypad_button(&mut self, button: usize, down: bool) {
+        self.expire_selbtn_delivery();
         // Script input is refreshed from runtime input before each script frame.
         if down {
             self.input.on_joypad_key_down(button);
@@ -841,6 +845,7 @@ impl CommandContext {
         self.layers.clear_all();
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
+        self.retire_observed_selbtn_wait();
         self.wait = wait::VmWait::default();
         self.stack.clear();
         self.render_object_keys_scratch.clear();
@@ -1644,6 +1649,7 @@ impl CommandContext {
             controller: Default::default(),
             wait: wait::VmWait::default(),
             decide_input: decide_observation::DecideInputLedger::default(),
+            selbtn_input: selbtn_observation::SelbtnInputLedger::default(),
             proc_generation: 0,
             last_proc_kind: ProcKind::Script,
             net: net::TnmNet::default(),
@@ -2408,7 +2414,9 @@ impl CommandContext {
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
         self.font_cache = FontCache::with_layout_profile(self.font_cache.layout_profile());
+        self.retire_observed_selbtn_wait();
         self.wait = wait::VmWait::default();
+        self.invalidate_decide_pointer_proof();
         self.stack.clear();
 
         // C_elm_flag::init_local(): A..F/X/S and local NAMAE are local;
@@ -3792,6 +3800,7 @@ impl CommandContext {
     }
 
     pub fn on_key_down(&mut self, k: input::VmKey) {
+        self.selbtn_input.delivery = None;
         if self.controller.keyboard_event(k, true) {
             return;
         }
@@ -3800,6 +3809,7 @@ impl CommandContext {
 
     /// Returns true only when the key was translated into stage-button pointer input.
     pub(crate) fn on_compatibility_key_down(&mut self, k: input::VmKey) -> bool {
+        self.selbtn_input.delivery = None;
         self.on_key_down_inner(k, true)
     }
 
@@ -3940,6 +3950,7 @@ impl CommandContext {
         k: input::VmKey,
         expected: Option<DecidedWait>,
     ) -> Option<DecidedWait> {
+        self.selbtn_input.delivery = None;
         if self.controller.keyboard_event(k, false) {
             return None;
         }
@@ -3992,6 +4003,7 @@ impl CommandContext {
     }
 
     pub fn on_text_input(&mut self, text: &str) {
+        self.expire_selbtn_delivery();
         self.prepare_text_font();
         let metrics = self.font_cache.cell_metrics(text);
         if self.globals.system.messagebox_modal.is_some() {
@@ -4014,6 +4026,7 @@ impl CommandContext {
     }
 
     pub fn on_ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        self.expire_selbtn_delivery();
         self.prepare_text_font();
         let metrics = self.font_cache.cell_metrics(text);
         if self.globals.system.messagebox_modal.is_some() {
@@ -4038,6 +4051,7 @@ impl CommandContext {
     }
 
     pub fn on_ime_disabled(&mut self) {
+        self.expire_selbtn_delivery();
         let Some((form_id, idx)) = self.globals.focused_editbox else {
             return;
         };
@@ -4131,8 +4145,10 @@ impl CommandContext {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
+        self.selbtn_input.delivery = None;
         self.stage_button_focus = None;
         self.input.on_mouse_move(x, y);
+        self.revalidate_selbtn_pointer();
         if self.update_editbox_drag_selection() {
             return;
         }
@@ -4161,6 +4177,10 @@ impl CommandContext {
     }
 
     pub fn on_mouse_down(&mut self, b: input::VmMouseButton) {
+        self.selbtn_input.delivery = None;
+        if b == input::VmMouseButton::Left {
+            self.selbtn_input.pointer = None;
+        }
         self.stage_button_focus = None;
         if sg_input_trace_enabled() {
             eprintln!(
@@ -4282,8 +4302,10 @@ impl CommandContext {
     }
 
     pub fn on_mouse_up(&mut self, b: input::VmMouseButton) {
+        self.selbtn_input.delivery = None;
+        self.take_selbtn_pointer_release(b, false);
         self.take_decide_pointer_release(b, false);
-        self.dispatch_mouse_up(b, None);
+        self.dispatch_mouse_up(b, None, None);
     }
 
     /// Deliver the normal pointer release; observe only the hard wait's
@@ -4293,15 +4315,35 @@ impl CommandContext {
         b: input::VmMouseButton,
         position_valid: bool,
     ) -> Option<DecidedWait> {
+        match self.on_pointer_up_observed(b, position_valid) {
+            Some(PointerReceipt::Decide(decided)) => Some(decided),
+            _ => None,
+        }
+    }
+
+    /// Deliver one ordinary release. A choice receipt is possible only after
+    /// its native pointer-down owner and the native result-delivery branch.
+    pub fn on_pointer_up_observed(
+        &mut self,
+        b: input::VmMouseButton,
+        position_valid: bool,
+    ) -> Option<PointerReceipt> {
+        self.selbtn_input.delivery = None;
+        let choice = self.take_selbtn_pointer_release(b, position_valid);
         let expected = self.take_decide_pointer_release(b, position_valid);
-        self.dispatch_mouse_up(b, expected)
+        let receipt = self.dispatch_mouse_up(b, expected, choice);
+        if let Some(PointerReceipt::Selection(selected)) = receipt {
+            self.selbtn_input.delivery = Some(selected);
+        }
+        receipt
     }
 
     fn dispatch_mouse_up(
         &mut self,
         b: input::VmMouseButton,
         expected: Option<DecidedWait>,
-    ) -> Option<DecidedWait> {
+        choice: Option<SelectedChoice>,
+    ) -> Option<PointerReceipt> {
         if sg_input_trace_enabled() {
             eprintln!(
                 "[SG_DEBUG][INPUT] mouse_up {:?} at=({}, {})",
@@ -4315,8 +4357,11 @@ impl CommandContext {
         if self.handle_msg_back_mouse_up(b) {
             return None;
         }
-        if self.handle_selbtn_mouse_up(b) {
-            return None;
+        let (handled, delivered) = self.handle_selbtn_mouse_up(b);
+        if handled {
+            return choice
+                .filter(|expected| Some(expected.slot) == delivered)
+                .map(PointerReceipt::Selection);
         }
         let left_down_up =
             matches!(b, input::VmMouseButton::Left) && self.input.vk_down_up_stock(0x01);
@@ -4349,12 +4394,13 @@ impl CommandContext {
             return None;
         }
         if left_down_up && !self.advance_message_wait(true) {
-            return self.notify_decide_release(expected);
+            return self.notify_decide_release(expected).map(PointerReceipt::Decide);
         }
         None
     }
 
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {
+        self.selbtn_input.delivery = None;
         self.input.on_mouse_wheel(delta_y);
         if self.globals.syscom.msg_back_open {
             if delta_y > 0 {
@@ -4595,6 +4641,9 @@ impl CommandContext {
     }
 
     pub fn wait_poll(&mut self) -> bool {
+        // The observed immediate SCRIPT entry takes its receipt before this
+        // ordinary poll. Any intervening ordinary poll expires the ticket.
+        self.selbtn_input.delivery = None;
         self.poll_native_messagebox_result();
 
         // flow_proc.cpp::tnm_message_wait_proc(): click/message-skip first
@@ -4858,6 +4907,9 @@ impl CommandContext {
     }
 
     pub fn set_screen_size(&mut self, w: u32, h: u32) {
+        if (w, h) != (self.screen_w, self.screen_h) {
+            self.invalidate_decide_pointer_proof();
+        }
         self.screen_w = w;
         self.screen_h = h;
         self.ui.sync_layout(&mut self.layers, w, h);
@@ -4865,6 +4917,7 @@ impl CommandContext {
     }
 
     pub fn tick_frame(&mut self) {
+        self.selbtn_input.delivery = None;
         #[cfg(target_os = "vita")]
         self.movie.evict_idle_streams();
         let now = crate::platform_time::Instant::now();
@@ -7362,6 +7415,7 @@ impl CommandContext {
     }
 
     fn clear_selbtn_items_from_front_stage(&mut self) {
+        self.retire_observed_selbtn_wait();
         let old_items = self
             .globals
             .stage_forms
@@ -7446,13 +7500,13 @@ impl CommandContext {
         }
     }
 
-    fn handle_selbtn_mouse_up(&mut self, b: input::VmMouseButton) -> bool {
+    fn handle_selbtn_mouse_up(&mut self, b: input::VmMouseButton) -> (bool, Option<usize>) {
         let selection_active = self.globals.selbtn.started
             || self.globals.selbtn.pressed_index.is_some()
             || self.globals.selbtn.decide_anime_type > 0
             || self.globals.selbtn.close_anime_type > 0;
         if !selection_active {
-            return false;
+            return (false, None);
         }
         match b {
             input::VmMouseButton::Left => {
@@ -7460,11 +7514,21 @@ impl CommandContext {
                 let inside = std::mem::take(&mut self.globals.selbtn.pressed_inside);
                 let released = self.selbtn_hit_index(self.input.mouse_x, self.input.mouse_y);
                 self.sync_selbtn_item_selection();
-                if self.selbtn_accepts_input() && inside && pressed.is_some() && pressed == released
+                if self.selbtn_accepts_input()
+                    && inside
+                    && let Some(slot) = pressed
+                    && released == Some(slot)
                 {
-                    self.finish_selbtn(pressed.unwrap_or(0) as i64);
+                    self.finish_selbtn(slot as i64);
+                    // Read the value the ordinary SEL_BTN proc will actually
+                    // deliver to the VM, not the cursor or observer's guess.
+                    if self.globals.selbtn.result_delivered
+                        && matches!(self.wait.pending_value.as_ref(), Some(Value::Int(v)) if *v == slot as i64)
+                    {
+                        return (true, Some(slot));
+                    }
                 }
-                true
+                (true, None)
             }
             input::VmMouseButton::Right => {
                 if self.selbtn_accepts_input()
@@ -7473,9 +7537,9 @@ impl CommandContext {
                 {
                     self.finish_selbtn(-1);
                 }
-                true
+                (true, None)
             }
-            _ => true,
+            _ => (true, None),
         }
     }
 
