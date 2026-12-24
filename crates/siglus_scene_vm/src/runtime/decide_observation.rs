@@ -39,7 +39,7 @@ pub(super) struct DecideInputLedger {
     // These are host event phases, not the gameplay engine's key stocks.
     // Keep held phases through a restore, but never carry a proof across it.
     enter_held: bool,
-    pointer_held: bool,
+    pub(super) pointer_held: bool,
     // Never backed up with the gameplay wait or included in a save.
     last_wait_sequence: u64,
     enter: Option<u64>,
@@ -101,7 +101,7 @@ impl CommandContext {
         Some(generation)
     }
 
-    fn bounded_message_selection_clear(&self) -> bool {
+    pub(super) fn bounded_message_selection_clear(&self) -> bool {
         if self.globals.focused_stage_mwnd.is_some() || self.globals.stage_forms.len() > 16 {
             return false;
         }
@@ -175,6 +175,7 @@ impl CommandContext {
     /// Revalidate outstanding proofs across ordinary events and frame ticks.
     /// Input routing and stock consumption never depend on these proofs.
     pub fn revalidate_decide_input_proofs(&mut self) {
+        self.revalidate_selbtn_pointer();
         if self.decide_input.enter.is_some()
             && self.decide_input.enter != self.offered_enter_generation()
         {
@@ -189,6 +190,7 @@ impl CommandContext {
 
     /// An out-of-scope raw pointer sample cannot be normalized into proof.
     pub fn invalidate_decide_pointer_proof(&mut self) {
+        self.selbtn_input.pointer = None;
         self.decide_input.pointer = None;
     }
 
@@ -221,16 +223,28 @@ impl CommandContext {
             self.invalidate_decide_pointer_proof();
         }
         self.revalidate_decide_input_proofs();
-        let candidate = if button == input::VmMouseButton::Left
+        let fresh = button == input::VmMouseButton::Left
             && !std::mem::replace(&mut self.decide_input.pointer_held, true)
             && !self.input.is_mouse_down(button)
-            && position_valid
+            && position_valid;
+        let candidate = fresh.then(|| self.offered_pointer_scope()).flatten();
+        let choice = if fresh
+            && self.globals.selbtn.pressed_index.is_none()
+            && !self.globals.selbtn.pressed_inside
         {
-            self.offered_pointer_scope()
+            self.selbtn_pointer_target()
         } else {
             None
         };
         self.on_mouse_down(button);
+        if let Some(target) = choice
+            && self.input.is_mouse_down(button)
+            && self.globals.selbtn.pressed_index == Some(target.choice.slot)
+            && self.globals.selbtn.pressed_inside
+            && self.selbtn_pointer_target() == Some(target)
+        {
+            self.selbtn_input.pointer = Some(target);
+        }
         if let Some(scope) = candidate
             && self.input.is_mouse_down(button)
             && self.offered_pointer_scope() == Some(scope)

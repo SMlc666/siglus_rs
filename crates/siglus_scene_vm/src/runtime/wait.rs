@@ -921,6 +921,7 @@ pub struct VmWait {
     /// configured sync_type. Ordinary key/message wait notifications must not
     /// pop this process.
     selbtn: bool,
+    selbtn_generation: u64,
     /// OBJBTNGROUP.SEL completes only when its button group decides or cancels.
     /// An unrelated click must not supply a default selection result.
     group_selection: Option<(u32, i64, usize)>,
@@ -1059,6 +1060,7 @@ impl VmWait {
             };
             if !processing {
                 self.selbtn = false;
+                self.selbtn_generation = 0;
             }
         }
 
@@ -1480,6 +1482,25 @@ impl VmWait {
     pub fn wait_selbtn(&mut self) {
         self.mark_block_request();
         self.selbtn = true;
+        self.selbtn_generation = 0;
+    }
+
+    pub(super) fn stamp_selbtn_wait(&mut self, generation: u64) {
+        self.selbtn_generation = generation;
+    }
+
+    pub(super) fn exclusive_selbtn_generation(&self) -> Option<u64> {
+        (self.selbtn
+            && self.selbtn_generation != 0
+            && !self.message_key_after_reveal
+            && !self.waiting_for_key
+            && !self.generic_key_wait
+            && !self.message_key_wait
+            && self.group_selection.is_none()
+            && self.pending_value.is_none()
+            && !self.system_modal
+            && !self.needs_continuous_frame())
+        .then_some(self.selbtn_generation)
     }
 
     pub fn set_selbtn_result(&mut self, result: i64) {
@@ -2054,6 +2075,7 @@ impl VmWait {
 
     pub fn clear(&mut self) {
         self.selbtn = false;
+        self.selbtn_generation = 0;
         self.group_selection = None;
         self.until = None;
         self.mwnd_animation_wait = false;

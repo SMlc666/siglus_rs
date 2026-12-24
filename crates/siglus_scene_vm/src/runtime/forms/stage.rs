@@ -2543,6 +2543,8 @@ fn stage_wipe_btnselitem_lists(
     sync_global_front: bool,
 ) {
     if sync_global_front {
+        // BACK replaces FRONT even if all row geometry and text are equal.
+        ctx.retire_observed_selbtn_wait();
         st.btn_select_states.insert(1, ctx.globals.selbtn.clone());
     }
 
@@ -2862,6 +2864,9 @@ pub(crate) fn free_stage_form(ctx: &mut CommandContext, form_id: u32) {
     let Some(mut st) = ctx.globals.stage_forms.remove(&form_id) else {
         return;
     };
+    if form_id == normal_stage_form_id(ctx) {
+        ctx.retire_observed_selbtn_wait();
+    }
 
     for stage_idx in TNM_STAGE_BACK..TNM_STAGE_CNT {
         if let Some(objects) = st.object_lists.get_mut(&stage_idx) {
@@ -3826,13 +3831,16 @@ fn apply_mwnd_name_waku_from_gameexe(
 }
 
 fn ensure_btnselitem(
-    _ctx: &mut CommandContext,
+    ctx: &mut CommandContext,
     st: &mut StageFormState,
     stage_idx: i64,
     item_idx: usize,
 ) {
     let list = st.btnselitem_lists.entry(stage_idx).or_default();
     if list.len() <= item_idx {
+        if stage_idx == 1 && current_stage_form_id(ctx) == normal_stage_form_id(ctx) {
+            ctx.retire_observed_selbtn_wait();
+        }
         list.resize_with(item_idx + 1, BtnSelItemState::default);
     }
 }
@@ -15895,6 +15903,12 @@ fn dispatch_btnselitem_list_op(
     }
     if op == crate::runtime::forms::codes::OBJECTLIST_RESIZE {
         let n = script_args.first().and_then(as_i64).unwrap_or(0).max(0) as usize;
+        if list.len() != n
+            && stage_idx == 1
+            && current_stage_form_id(ctx) == normal_stage_form_id(ctx)
+        {
+            ctx.retire_observed_selbtn_wait();
+        }
         if list.len() <= n {
             list.resize_with(n, BtnSelItemState::default);
         } else {
