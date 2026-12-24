@@ -47,6 +47,13 @@ impl DirEntry {
 
 pub type ReadDir = std::vec::IntoIter<io::Result<DirEntry>>;
 
+/// Type of an entry reported by a scoped provider's metadata lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    File,
+    Directory,
+}
+
 /// Pluggable filesystem provider (for example Urgal VFS / Android SAF).
 pub trait GameFsProvider: Send + Sync {
     fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
@@ -57,6 +64,19 @@ pub trait GameFsProvider: Send + Sync {
     fn read_dir(&self, path: &Path) -> io::Result<ReadDir>;
     fn is_file(&self, path: &Path) -> bool;
     fn is_dir(&self, path: &Path) -> bool;
+
+    /// Return `None` for an absent path, not for a failed metadata lookup.
+    /// Providers with typed metadata errors should override this compatibility default.
+    fn path_kind(&self, path: &Path) -> io::Result<Option<PathKind>> {
+        Ok(if self.is_file(path) {
+            Some(PathKind::File)
+        } else if self.is_dir(path) {
+            Some(PathKind::Directory)
+        } else {
+            None
+        })
+    }
+
     fn file_len(&self, path: &Path) -> io::Result<u64>;
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>>;
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
@@ -154,7 +174,7 @@ fn cached_dir_entry(
         return Ok(hit);
     }
 
-    if !provider.is_dir(dir) {
+    if provider.path_kind(dir)? != Some(PathKind::Directory) {
         SCOPED_PATH_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             cache.sync_provider(provider);
@@ -203,14 +223,12 @@ fn resolve_scoped_case_insensitive_with_kind(path: &Path) -> io::Result<Option<(
         return Ok(hit);
     }
 
-    let result = if provider.is_file(path) {
-        Some((path.to_owned(), true))
-    } else if provider.is_dir(path) {
-        Some((path.to_owned(), false))
+    let result = if let Some(kind) = provider.path_kind(path)? {
+        Some((path.to_owned(), kind == PathKind::File))
     } else {
         let mut suffix = Vec::new();
         let mut parent = path;
-        while !provider.is_dir(parent) {
+        loop {
             let (Some(base), Some(name)) = (parent.parent(), parent.file_name()) else {
                 SCOPED_PATH_CACHE.with(|cell| {
                     let mut cache = cell.borrow_mut();
@@ -224,20 +242,18 @@ fn resolve_scoped_case_insensitive_with_kind(path: &Path) -> io::Result<Option<(
             };
             suffix.push(name);
             parent = base;
+            if provider.path_kind(parent)? == Some(PathKind::Directory) {
+                break;
+            }
         }
         let mut resolved = parent.to_path_buf();
         let mut resolved_is_file = false;
         let mut found_all = true;
         for name in suffix.into_iter().rev() {
             let candidate = resolved.join(name);
-            if provider.is_file(&candidate) {
+            if let Some(kind) = provider.path_kind(&candidate)? {
                 resolved = candidate;
-                resolved_is_file = true;
-                continue;
-            }
-            if provider.is_dir(&candidate) {
-                resolved = candidate;
-                resolved_is_file = false;
+                resolved_is_file = kind == PathKind::File;
                 continue;
             }
             let Some(name_str) = name.to_str() else {
