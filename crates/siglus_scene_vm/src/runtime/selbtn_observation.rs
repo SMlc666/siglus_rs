@@ -74,6 +74,7 @@ pub(super) struct SelbtnInputLedger {
     // Lives outside VmWait and serialized game data, as in the KEYLIST ledger.
     sequence: u64,
     pub(super) pointer: Option<SelbtnTarget>,
+    pub(super) delivery: Option<SelectedChoice>,
 }
 
 impl CommandContext {
@@ -83,6 +84,7 @@ impl CommandContext {
     /// result delivery are unchanged.
     pub(super) fn retire_observed_selbtn_wait(&mut self) {
         self.selbtn_input.pointer = None;
+        self.selbtn_input.delivery = None;
         self.selbtn_input.sequence = self.selbtn_input.sequence.saturating_add(1);
         self.wait.stamp_selbtn_wait(0);
     }
@@ -226,6 +228,40 @@ impl CommandContext {
             viewport: (self.screen_w, self.screen_h),
             choice,
         })
+    }
+
+    /// Exact ordinary selector producer (including its opening animation),
+    /// for the VM's own delayed-return continuation binding only.
+    pub(crate) fn selbtn_return_generation(&self) -> Option<u64> {
+        self.wait
+            .exclusive_selbtn_generation()
+            .filter(|&generation| generation == self.selbtn_input.sequence)
+    }
+
+    pub(crate) fn expire_selbtn_delivery(&mut self) {
+        self.selbtn_input.delivery = None;
+    }
+
+    /// Claim the real release ticket before the next ordinary SCRIPT pump.
+    /// Never synthesize provenance from a pending integer alone; a later pump
+    /// after an animation or interruption has no such synchronous proof.
+    pub(crate) fn take_pending_selbtn_delivery(&mut self, expected: SelectedChoice) -> bool {
+        self.selbtn_input.delivery.take() == Some(expected)
+            && self.wait.matches_pending_selbtn(expected.slot)
+            && self.stack.is_empty()
+    }
+
+    /// A currently held native primary-pointer press, never an offer or a
+    /// release receipt. Its row belongs to the same revalidated front owner.
+    /// Used by an external explorer to check a fresh down before it sends up.
+    pub fn observe_held_selbtn(&self) -> Option<(u64, usize)> {
+        let expected = self.selbtn_input.pointer?;
+        (self.decide_input.pointer_held
+            && self.input.is_mouse_down(VmMouseButton::Left)
+            && self.globals.selbtn.pressed_index == Some(expected.choice.slot)
+            && self.globals.selbtn.pressed_inside
+            && self.selbtn_pointer_target() == Some(expected))
+        .then_some((expected.generation, expected.choice.slot))
     }
 
     pub(super) fn revalidate_selbtn_pointer(&mut self) {

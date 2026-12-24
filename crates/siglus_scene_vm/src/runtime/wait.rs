@@ -1503,6 +1503,18 @@ impl VmWait {
         .then_some(self.selbtn_generation)
     }
 
+    pub(super) fn matches_pending_selbtn(&self, slot: usize) -> bool {
+        self.selbtn
+            && !self.message_key_after_reveal
+            && !self.waiting_for_key
+            && !self.generic_key_wait
+            && !self.message_key_wait
+            && self.group_selection.is_none()
+            && !self.system_modal
+            && !self.needs_continuous_frame()
+            && matches!(self.pending_value.as_ref(), Some(Value::Int(v)) if *v == slot as i64)
+    }
+
     pub fn set_selbtn_result(&mut self, result: i64) {
         // C_elm_btn_select::decide() pushes the selected zero-based index before
         // clearing processing_flag_2. Keep the value pending while the dedicated

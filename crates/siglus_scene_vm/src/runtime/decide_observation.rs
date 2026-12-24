@@ -190,6 +190,7 @@ impl CommandContext {
 
     /// An out-of-scope raw pointer sample cannot be normalized into proof.
     pub fn invalidate_decide_pointer_proof(&mut self) {
+        self.selbtn_input.delivery = None;
         self.selbtn_input.pointer = None;
         self.decide_input.pointer = None;
     }

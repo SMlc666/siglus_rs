@@ -27,10 +27,10 @@ use std::{
 
 // Duplicate strings use the same string-table index on purpose. An OFF slot
 // separates the ON entries, and a READ entry still has visible geometry.
-fn program(exact_second: i32) -> Vec<u8> {
+fn program(exact_second: i32, sync_type: i32) -> Vec<u8> {
     let mut c = Code::default();
     c.line(42);
-    let args = [
+    let mut args = vec![
         (codes::FM_STR, 0),
         (codes::FM_INT, 1),
         (codes::FM_STR, 0),
@@ -40,6 +40,9 @@ fn program(exact_second: i32) -> Vec<u8> {
         (codes::FM_STR, 0),
         (codes::FM_INT, 2),
     ];
+    if sync_type != 0 {
+        args.push((codes::FM_INT, sync_type));
+    }
     c.0.push(cd::ELM_POINT);
     for (ty, word) in
         std::iter::once((codes::FM_INT, codes::ELM_GLOBAL_SELBTN)).chain(args.iter().copied())
@@ -54,7 +57,10 @@ fn program(exact_second: i32) -> Vec<u8> {
     for (ty, _) in args.iter().rev() {
         c.0.extend(ty.to_le_bytes());
     }
-    c.0.extend(0i32.to_le_bytes());
+    c.0.extend(i32::from(sync_type != 0).to_le_bytes());
+    if sync_type != 0 {
+        c.0.extend(4i32.to_le_bytes()); // native named synchronization mode
+    }
     c.0.extend(codes::FM_INT.to_le_bytes());
     c.0.extend(0i32.to_le_bytes()); // the SELBTN command's native read flag on line 42
     // Check the VM's returned integer, independently of the receipt.
@@ -102,6 +108,10 @@ fn with_menu(test: impl FnOnce(&mut SceneVm<'_>, SelbtnWait)) {
 }
 
 fn with_expected_slot(exact_second: i32, test: impl FnOnce(&mut SceneVm<'_>, SelbtnWait)) {
+    with_menu_config(exact_second, 0, test);
+}
+
+fn with_menu_config(exact_second: i32, sync_type: i32, test: impl FnOnce(&mut SceneVm<'_>, SelbtnWait)) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let root = std::env::temp_dir().join(format!(
         "siglus-selbtn-offer-{}-{}",
@@ -110,7 +120,7 @@ fn with_expected_slot(exact_second: i32, test: impl FnOnce(&mut SceneVm<'_>, Sel
     ));
     fs::create_dir(&root).unwrap();
     let path = root.join("Scene.pck");
-    fs::write(&path, program(exact_second)).unwrap();
+    fs::write(&path, program(exact_second, sync_type)).unwrap();
     let pck = ScenePck::load_and_rebuild(&path, &ScenePckDecodeOptions::default()).unwrap();
     let scene = pck
         .scn_data_slice(pck.find_scene_no("start").unwrap())
@@ -182,13 +192,21 @@ fn file_backed_pointer_selects_actual_uncompressed_slots() {
             assert_eq!(vm.ctx.on_pointer_up_observed(Left, true), None);
             press(vm, hit);
             assert_eq!(vm.ctx.observe_selbtn_wait(), None);
+            assert_eq!(vm.ctx.observe_held_selbtn(), Some((wait.generation, slot)));
+            let expected = SelectedChoice {
+                generation: wait.generation,
+                slot,
+            };
             assert_eq!(
                 vm.ctx.on_pointer_up_observed(Left, true),
-                Some(PointerReceipt::Selection(SelectedChoice {
-                    generation: wait.generation,
-                    slot,
-                }))
+                Some(PointerReceipt::Selection(expected))
             );
+            assert_eq!(vm.ctx.observe_held_selbtn(), None);
+            assert_eq!(
+                vm.run_script_proc_observed_selection(expected).unwrap().1,
+                Some(expected)
+            );
+            assert_eq!(vm.run_script_proc_observed_selection(expected).unwrap().1, None);
             branch(vm, slot);
             assert_eq!(vm.ctx.on_pointer_up_observed(Left, true), None);
         });
@@ -207,6 +225,7 @@ fn missing_duplicate_foreign_and_invalid_down_cannot_claim_a_result() {
         assert_eq!(vm.ctx.observe_selbtn_wait(), Some(wait.clone()));
         press(vm, first);
         vm.ctx.on_mouse_move(second.0, second.1);
+        assert_eq!(vm.ctx.observe_held_selbtn(), None);
         assert_eq!(vm.ctx.on_pointer_up_observed(Left, true), None);
         assert_eq!(vm.ctx.observe_selbtn_wait(), Some(wait));
         press(vm, first);
@@ -432,4 +451,112 @@ fn wipe_replaces_same_geometry_owner_and_retires_suspended_wait() {
             branch(vm, 2);
         });
     }
+}
+
+#[test]
+fn synchronous_vm_return_proof_requires_real_pending_ticket() {
+    for forged in [false, true] {
+        with_menu(|vm, wait| {
+            let hit = wait.choices[1].center();
+            let expected = SelectedChoice { generation: wait.generation, slot: 2 };
+            press(vm, hit);
+            assert_eq!(vm.ctx.on_pointer_up_observed(Left, true), Some(PointerReceipt::Selection(expected)));
+            let requested = if forged {
+                SelectedChoice { slot: 1, ..expected }
+            } else {
+                vm.ctx.on_mouse_move(hit.0, hit.1); // an intervening actual event
+                expected
+            };
+            assert_eq!(vm.run_script_proc_observed_selection(requested).unwrap().1, None);
+            branch(vm, 2);
+        });
+    }
+}
+
+#[test]
+fn pending_native_result_is_not_a_delayed_vm_consumption_proof() {
+    with_menu(|vm, wait| {
+        let expected = SelectedChoice { generation: wait.generation, slot: 2 };
+        // Test authored late sync rather than fabricating a pending result.
+        vm.ctx.tables.sel_btn_templates[0].close_anime_type = 1;
+        vm.ctx.tables.sel_btn_templates[0].close_anime_time = 500;
+        press(vm, wait.choices[1].center());
+        assert_eq!(vm.ctx.on_pointer_up_observed(Left, true), Some(PointerReceipt::Selection(expected)));
+        assert_eq!(vm.run_script_proc_observed_selection(expected).unwrap().1, None);
+        assert!(vm.is_blocked());
+        assert_eq!(vm.run_script_proc_observed_selection(expected).unwrap().1, None);
+    });
+}
+
+#[test]
+fn foreign_native_producer_does_not_own_the_main_delayed_return() {
+    with_menu(|vm, old| {
+        let args: Vec<_> = [1, 0, 1, 2]
+            .into_iter()
+            .flat_map(|kind| [Value::Str("row".into()), Value::Int(kind)])
+            .collect();
+        // Actual second form invocation outside the main script's original
+        // CD_COMMAND (as a separate callback could do). Same option layout.
+        assert!(
+            global::dispatch_global_form(
+                &mut vm.ctx,
+                codes::ELM_GLOBAL_SELBTN as u32,
+                &args,
+            )
+            .unwrap()
+        );
+        vm.ctx.discard_read_flag_no_request();
+        let new = vm.ctx.observe_selbtn_wait().unwrap();
+        assert_ne!(old.generation, new.generation);
+        assert_eq!(old.choices, new.choices);
+        press(vm, new.choices[1].center());
+        let delivered = SelectedChoice { generation: new.generation, slot: 2 };
+        assert_eq!(
+            vm.ctx.on_pointer_up_observed(Left, true),
+            Some(PointerReceipt::Selection(delivered))
+        );
+        assert_eq!(vm.run_script_proc_observed_selection(delivered).unwrap().1, None);
+        // The game still executes its pre-existing delayed return path; that
+        // does not certify it as the return of the new observed producer.
+        branch(vm, 2);
+    });
+}
+
+#[test]
+fn prior_ordinary_poll_and_tick_expire_the_synchronous_return_ticket() {
+    with_menu_config(2, 1, |vm, menu| {
+        assert_eq!(vm.ctx.globals.selbtn.sync_type, 1);
+        let template = &mut vm.ctx.tables.sel_btn_templates[0];
+        template.decide_anime_type = 1;
+        template.decide_anime_time = 2;
+        template.close_anime_type = 1;
+        template.close_anime_time = 5000;
+        press(vm, menu.choices[1].center());
+        let delivered = SelectedChoice { generation: menu.generation, slot: 2 };
+        assert_eq!(
+            vm.ctx.on_pointer_up_observed(Left, true),
+            Some(PointerReceipt::Selection(delivered))
+        );
+        // Ordinary main poll and frame advancement occur first; the release
+        // ticket cannot survive until a later selector synchronization point.
+        vm.run_script_proc().unwrap();
+        for _ in 0..32 {
+            #[cfg(feature = "virtual-clock")]
+            siglus_scene_vm::platform_time::advance_virtual_clock(std::time::Duration::from_millis(2));
+            #[cfg(not(feature = "virtual-clock"))]
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            vm.tick_frame().unwrap();
+            if !vm.ctx.globals.selbtn.processing_flag_1 {
+                break;
+            }
+        }
+        assert!(!vm.ctx.globals.selbtn.processing_flag_1);
+        assert!(vm.ctx.globals.selbtn.close_anime_type > 0);
+        assert_eq!(vm.run_script_proc_observed_selection(delivered).unwrap().1, None);
+        // The native close animation is still active, so the conservative
+        // hard-wait catalog is not yet offered. The real script nevertheless
+        // reached exactly its integer==2 branch and is blocked there.
+        assert_eq!(vm.current_line_no(), 200);
+        assert!(vm.is_blocked());
+    });
 }

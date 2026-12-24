@@ -676,6 +676,7 @@ impl CommandContext {
     }
 
     pub(crate) fn on_joypad_button(&mut self, button: usize, down: bool) {
+        self.expire_selbtn_delivery();
         // Script input is refreshed from runtime input before each script frame.
         if down {
             self.input.on_joypad_key_down(button);
@@ -3799,6 +3800,7 @@ impl CommandContext {
     }
 
     pub fn on_key_down(&mut self, k: input::VmKey) {
+        self.selbtn_input.delivery = None;
         if self.controller.keyboard_event(k, true) {
             return;
         }
@@ -3807,6 +3809,7 @@ impl CommandContext {
 
     /// Returns true only when the key was translated into stage-button pointer input.
     pub(crate) fn on_compatibility_key_down(&mut self, k: input::VmKey) -> bool {
+        self.selbtn_input.delivery = None;
         self.on_key_down_inner(k, true)
     }
 
@@ -3947,6 +3950,7 @@ impl CommandContext {
         k: input::VmKey,
         expected: Option<DecidedWait>,
     ) -> Option<DecidedWait> {
+        self.selbtn_input.delivery = None;
         if self.controller.keyboard_event(k, false) {
             return None;
         }
@@ -3999,6 +4003,7 @@ impl CommandContext {
     }
 
     pub fn on_text_input(&mut self, text: &str) {
+        self.expire_selbtn_delivery();
         self.prepare_text_font();
         let metrics = self.font_cache.cell_metrics(text);
         if self.globals.system.messagebox_modal.is_some() {
@@ -4021,6 +4026,7 @@ impl CommandContext {
     }
 
     pub fn on_ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        self.expire_selbtn_delivery();
         self.prepare_text_font();
         let metrics = self.font_cache.cell_metrics(text);
         if self.globals.system.messagebox_modal.is_some() {
@@ -4045,6 +4051,7 @@ impl CommandContext {
     }
 
     pub fn on_ime_disabled(&mut self) {
+        self.expire_selbtn_delivery();
         let Some((form_id, idx)) = self.globals.focused_editbox else {
             return;
         };
@@ -4138,6 +4145,7 @@ impl CommandContext {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
+        self.selbtn_input.delivery = None;
         self.stage_button_focus = None;
         self.input.on_mouse_move(x, y);
         self.revalidate_selbtn_pointer();
@@ -4169,6 +4177,7 @@ impl CommandContext {
     }
 
     pub fn on_mouse_down(&mut self, b: input::VmMouseButton) {
+        self.selbtn_input.delivery = None;
         if b == input::VmMouseButton::Left {
             self.selbtn_input.pointer = None;
         }
@@ -4293,6 +4302,7 @@ impl CommandContext {
     }
 
     pub fn on_mouse_up(&mut self, b: input::VmMouseButton) {
+        self.selbtn_input.delivery = None;
         self.take_selbtn_pointer_release(b, false);
         self.take_decide_pointer_release(b, false);
         self.dispatch_mouse_up(b, None, None);
@@ -4318,9 +4328,14 @@ impl CommandContext {
         b: input::VmMouseButton,
         position_valid: bool,
     ) -> Option<PointerReceipt> {
+        self.selbtn_input.delivery = None;
         let choice = self.take_selbtn_pointer_release(b, position_valid);
         let expected = self.take_decide_pointer_release(b, position_valid);
-        self.dispatch_mouse_up(b, expected, choice)
+        let receipt = self.dispatch_mouse_up(b, expected, choice);
+        if let Some(PointerReceipt::Selection(selected)) = receipt {
+            self.selbtn_input.delivery = Some(selected);
+        }
+        receipt
     }
 
     fn dispatch_mouse_up(
@@ -4385,6 +4400,7 @@ impl CommandContext {
     }
 
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {
+        self.selbtn_input.delivery = None;
         self.input.on_mouse_wheel(delta_y);
         if self.globals.syscom.msg_back_open {
             if delta_y > 0 {
@@ -4625,6 +4641,9 @@ impl CommandContext {
     }
 
     pub fn wait_poll(&mut self) -> bool {
+        // The observed immediate SCRIPT entry takes its receipt before this
+        // ordinary poll. Any intervening ordinary poll expires the ticket.
+        self.selbtn_input.delivery = None;
         self.poll_native_messagebox_result();
 
         // flow_proc.cpp::tnm_message_wait_proc(): click/message-skip first
@@ -4898,6 +4917,7 @@ impl CommandContext {
     }
 
     pub fn tick_frame(&mut self) {
+        self.selbtn_input.delivery = None;
         #[cfg(target_os = "vita")]
         self.movie.evict_idle_streams();
         let now = crate::platform_time::Instant::now();
