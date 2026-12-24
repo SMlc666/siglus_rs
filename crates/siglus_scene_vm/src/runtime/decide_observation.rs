@@ -1,0 +1,441 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+use super::{CommandContext, globals, input};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecideAction {
+    Enter,
+    PrimaryPointer,
+}
+
+/// A currently observed KEYLIST wait, not a completed action or full catalog.
+/// The generation belongs only to this VM instance; it is not a scene ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecideWait {
+    pub generation: u64,
+    pub enter: bool,
+    pub primary_pointer: bool,
+}
+
+/// One normal down/up consumed by the observed hard wait's own branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecidedWait {
+    pub generation: u64,
+    pub action: DecideAction,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PointerScope {
+    generation: u64,
+    form: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Default)]
+pub(super) struct DecideInputLedger {
+    // These are host event phases, not the gameplay engine's key stocks.
+    // Keep held phases through a restore, but never carry a proof across it.
+    enter_held: bool,
+    pointer_held: bool,
+    // Never backed up with the gameplay wait or included in a save.
+    last_wait_sequence: u64,
+    enter: Option<u64>,
+    pointer: Option<PointerScope>,
+}
+
+impl CommandContext {
+    /// Create the ordinary KEYLIST.WAIT/WAIT_FORCE and allocate an independent
+    /// observation identity which lives with this CommandContext, not a save
+    /// point, scheduler counter, or temporarily replaced VmWait.
+    pub fn wait_for_keylist_decide(&mut self, skip_disabled: bool) {
+        self.wait.wait_input_key(skip_disabled);
+        self.decide_input.enter = None;
+        self.decide_input.pointer = None;
+        let serial = self.decide_input.last_wait_sequence.saturating_add(1);
+        self.decide_input.last_wait_sequence = serial;
+        // Reserve MAX as permanent exhaustion rather than reuse a prior ID.
+        if serial < u64::MAX {
+            self.wait.stamp_decide_wait(serial);
+        }
+    }
+
+    fn current_decide_generation(&self) -> Option<u64> {
+        self.wait
+            .exclusive_hard_decide_generation()
+            .filter(|&generation| generation == self.decide_input.last_wait_sequence)
+    }
+
+    /// Inspect a conservative subset of native input offers without pumping
+    /// time, running the VM, using stock input, or updating hover state.
+    ///
+    /// Message reveals, selections, skip, modals, external/native input
+    /// interception, and pointer targets that could be controls are not
+    /// enumerated. A zero-offer wait is not a terminal state.
+    pub fn observe_decide_wait(&self) -> Option<DecideWait> {
+        Some(DecideWait {
+            generation: self.offered_decide_generation()?,
+            enter: !self.is_vm_key_disabled(input::VmKey::Enter),
+            primary_pointer: self.closed_pointer_scope(),
+        })
+    }
+
+    fn offered_decide_generation(&self) -> Option<u64> {
+        let generation = self.current_decide_generation()?;
+        if !self.globals.system.active_flag
+            || self.platform_shortcuts_blocked()
+            || self.globals.syscom.hide_mwnd.onoff
+            || self.globals.focused_stage_group.is_some()
+            || !self.bounded_message_selection_clear()
+            || self.excall_state.ex_call_flag
+            || self.runtime_is_skipping()
+            || self.globals.syscom.read_skip.onoff
+            || self.globals.script.skip_trigger
+            || self.ui.mwnd.msg.waiting
+            || self.controller.has_held_action()
+        {
+            return None;
+        }
+        Some(generation)
+    }
+
+    fn bounded_message_selection_clear(&self) -> bool {
+        if self.globals.focused_stage_mwnd.is_some() || self.globals.stage_forms.len() > 16 {
+            return false;
+        }
+        let mut remaining = 256;
+        self.globals.stage_forms.values().all(|stage| {
+            stage.mwnd_lists.len() <= 16
+                && stage.mwnd_lists.values().all(|list| {
+                    if list.len() > remaining {
+                        return false;
+                    }
+                    remaining -= list.len();
+                    !list.iter().any(|m| m.open && m.selection.is_some())
+                })
+        })
+    }
+
+    fn closed_pointer_scope(&self) -> bool {
+        // Do not guess a free coordinate or reuse an old mouse hit. Only
+        // admit an in-viewport primary click in a bounded, control-free
+        // normal stage. A nonempty editbox/selection scope needs its own
+        // adapter. Unknown or oversized trees fail closed.
+        if !self.globals.editbox_lists.is_empty() || self.pending_cursor_position.is_some() {
+            return false;
+        }
+        let Some(form) = self.active_button_stage_form_id() else {
+            return false;
+        };
+        let Some(stage) = self.globals.stage_forms.get(&form) else {
+            return false;
+        };
+        if stage.group_lists.len() > 16
+            || stage
+                .group_lists
+                .values()
+                .any(|groups| groups.len() > 256 || groups.iter().any(|g| g.is_doing()))
+            || stage.mwnd_lists.values().flatten().any(|m| m.open)
+            || stage.object_lists.len() > 16
+            || self.ui.mwnd.projection_active
+        {
+            return false;
+        }
+        let mut budget = 4096;
+        stage
+            .object_lists
+            .values()
+            .all(|objects| control_free(objects, &mut budget, 0))
+    }
+
+    fn offered_enter_generation(&self) -> Option<u64> {
+        if self.is_vm_key_disabled(input::VmKey::Enter) {
+            return None;
+        }
+        self.offered_decide_generation()
+    }
+
+    fn offered_pointer_scope(&self) -> Option<PointerScope> {
+        let generation = self.offered_decide_generation()?;
+        let x = u32::try_from(self.input.mouse_x).ok()?;
+        let y = u32::try_from(self.input.mouse_y).ok()?;
+        if x >= self.screen_w || y >= self.screen_h || !self.closed_pointer_scope() {
+            return None;
+        }
+        Some(PointerScope {
+            generation,
+            form: self.active_button_stage_form_id()?,
+            width: self.screen_w,
+            height: self.screen_h,
+        })
+    }
+
+    /// Revalidate outstanding proofs across ordinary events and frame ticks.
+    /// Input routing and stock consumption never depend on these proofs.
+    pub fn revalidate_decide_input_proofs(&mut self) {
+        if self.decide_input.enter.is_some()
+            && self.decide_input.enter != self.offered_enter_generation()
+        {
+            self.decide_input.enter = None;
+        }
+        if self.decide_input.pointer.is_some()
+            && self.decide_input.pointer != self.offered_pointer_scope()
+        {
+            self.decide_input.pointer = None;
+        }
+    }
+
+    /// An out-of-scope raw pointer sample cannot be normalized into proof.
+    pub fn invalidate_decide_pointer_proof(&mut self) {
+        self.decide_input.pointer = None;
+    }
+
+    /// Deliver the ordinary key down/repeat, only arming a fresh actual down.
+    pub fn on_key_down_observed(&mut self, key: input::VmKey, repeat: bool) {
+        self.revalidate_decide_input_proofs();
+        let candidate = if key == input::VmKey::Enter
+            && !repeat
+            && !std::mem::replace(&mut self.decide_input.enter_held, true)
+            && !self.input.is_key_down(key)
+        {
+            self.offered_enter_generation()
+        } else {
+            None
+        };
+        self.on_key_down(key);
+        if let Some(generation) = candidate
+            && self.input.is_key_down(key)
+            && self.offered_enter_generation() == Some(generation)
+        {
+            self.decide_input.enter = Some(generation);
+        }
+        self.revalidate_decide_input_proofs();
+    }
+
+    /// Deliver the ordinary pointer down. The host must also certify its
+    /// unrounded raw point; the VM independently checks the mapped point.
+    pub fn on_mouse_down_observed(&mut self, button: input::VmMouseButton, position_valid: bool) {
+        if !position_valid {
+            self.invalidate_decide_pointer_proof();
+        }
+        self.revalidate_decide_input_proofs();
+        let candidate = if button == input::VmMouseButton::Left
+            && !std::mem::replace(&mut self.decide_input.pointer_held, true)
+            && !self.input.is_mouse_down(button)
+            && position_valid
+        {
+            self.offered_pointer_scope()
+        } else {
+            None
+        };
+        self.on_mouse_down(button);
+        if let Some(scope) = candidate
+            && self.input.is_mouse_down(button)
+            && self.offered_pointer_scope() == Some(scope)
+        {
+            self.decide_input.pointer = Some(scope);
+        }
+        self.revalidate_decide_input_proofs();
+    }
+
+    pub(super) fn take_decide_enter_release(
+        &mut self,
+        key: input::VmKey,
+        observed: bool,
+    ) -> Option<DecidedWait> {
+        if key != input::VmKey::Enter {
+            return None;
+        }
+        let held = std::mem::take(&mut self.decide_input.enter_held);
+        let generation = self.decide_input.enter.take()?;
+        (observed
+            && held
+            && self.input.is_key_down(key)
+            && self.offered_enter_generation() == Some(generation))
+        .then_some(DecidedWait {
+            generation,
+            action: DecideAction::Enter,
+        })
+    }
+
+    pub(super) fn take_decide_pointer_release(
+        &mut self,
+        button: input::VmMouseButton,
+        position_valid: bool,
+    ) -> Option<DecidedWait> {
+        if button != input::VmMouseButton::Left {
+            return None;
+        }
+        let held = std::mem::take(&mut self.decide_input.pointer_held);
+        let scope = self.decide_input.pointer.take()?;
+        (position_valid
+            && held
+            && self.input.is_mouse_down(button)
+            && self.offered_pointer_scope() == Some(scope))
+        .then_some(DecidedWait {
+            generation: scope.generation,
+            action: DecideAction::PrimaryPointer,
+        })
+    }
+
+    pub(super) fn notify_decide_release(
+        &mut self,
+        expected: Option<DecidedWait>,
+    ) -> Option<DecidedWait> {
+        // Called only at the live consumption branch after normal routing.
+        let admitted = expected.filter(|p| self.current_decide_generation() == Some(p.generation));
+        self.notify_wait_key();
+        self.revalidate_decide_input_proofs();
+        if self.wait.waiting_for_key() {
+            return None;
+        }
+        admitted
+    }
+}
+
+fn control_free(objects: &[globals::ObjectState], budget: &mut usize, depth: usize) -> bool {
+    if depth >= 12 || objects.len() > *budget {
+        return false;
+    }
+    *budget -= objects.len();
+    objects.iter().all(|obj| {
+        !obj.button.enabled
+            && (obj.runtime.child_objects.is_empty()
+                || control_free(&obj.runtime.child_objects, budget, depth + 1))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_older_wait_and_exhausted_serial_do_not_offer() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        ctx.wait_for_keylist_decide(true);
+        let before = ctx.observe_decide_wait().unwrap();
+        let old = std::mem::take(&mut ctx.wait);
+        ctx.wait_for_keylist_decide(true);
+        assert!(ctx.observe_decide_wait().unwrap().generation > before.generation);
+        ctx.wait = old;
+        assert!(ctx.wait.waiting_for_key());
+        assert_eq!(ctx.observe_decide_wait(), None);
+
+        ctx.decide_input.last_wait_sequence = u64::MAX - 2;
+        ctx.wait_for_keylist_decide(true);
+        assert_eq!(ctx.observe_decide_wait().unwrap().generation, u64::MAX - 1);
+        for _ in 0..2 {
+            ctx.wait = super::super::wait::VmWait::default();
+            ctx.wait_for_keylist_decide(true);
+            assert!(ctx.wait.waiting_for_key());
+            assert_eq!(ctx.observe_decide_wait(), None);
+        }
+    }
+
+    #[test]
+    fn captures_only_normal_matched_hard_wait_release() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        ctx.wait_for_keylist_decide(true);
+        let wait = ctx.observe_decide_wait().unwrap();
+        assert!(wait.enter);
+        assert_eq!(ctx.observe_decide_wait(), Some(wait));
+        assert_eq!(ctx.on_key_up_observed(input::VmKey::Enter), None);
+        ctx.on_key_down(input::VmKey::Letter('A'));
+        assert_eq!(ctx.on_key_up_observed(input::VmKey::Letter('A')), None);
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        assert_eq!(ctx.observe_decide_wait(), Some(wait));
+        assert_eq!(
+            ctx.on_key_up_observed(input::VmKey::Enter),
+            Some(DecidedWait {
+                generation: wait.generation,
+                action: DecideAction::Enter,
+            }),
+        );
+        assert_eq!(ctx.observe_decide_wait(), None);
+        assert_eq!(ctx.on_key_up_observed(input::VmKey::Enter), None);
+    }
+
+    #[test]
+    fn timer_modal_focused_group_skip_and_disabled_enter_are_not_key_offers() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        ctx.wait.wait_ms(1000);
+        assert_eq!(ctx.observe_decide_wait(), None);
+        ctx.wait.clear();
+        ctx.wait_for_keylist_decide(true);
+        ctx.globals.focused_stage_group = Some((0, 0, 0));
+        assert_eq!(ctx.observe_decide_wait(), None);
+        ctx.globals.focused_stage_group = None;
+        ctx.globals.script.skip_trigger = true;
+        assert_eq!(ctx.observe_decide_wait(), None);
+        ctx.globals.script.skip_trigger = false;
+        ctx.globals.script.key_disable.insert(0x0d);
+        assert!(!ctx.observe_decide_wait().unwrap().enter);
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        assert_eq!(ctx.on_key_up_observed(input::VmKey::Enter), None);
+        ctx.wait.wait_system_modal();
+        assert_eq!(ctx.observe_decide_wait(), None);
+    }
+
+    #[test]
+    fn actual_modal_dismissal_is_not_a_receipt_or_new_hard_wait() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        ctx.wait_for_keylist_decide(true);
+        let wait = ctx.observe_decide_wait().unwrap();
+        ctx.request_internal_system_messagebox_no_return(
+            0,
+            false,
+            "Generated modal".to_string(),
+            vec![globals::SystemMessageBoxButton {
+                label: "OK".to_string(),
+                value: 1,
+            }],
+        );
+        assert_eq!(ctx.observe_decide_wait(), None);
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        assert!(ctx.globals.system.messagebox_modal.is_none());
+        assert_eq!(ctx.on_key_up_observed(input::VmKey::Enter), None);
+        assert_eq!(ctx.observe_decide_wait(), Some(wait));
+    }
+
+    #[test]
+    fn pointer_offer_requires_bounded_control_free_scope() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        ctx.wait_for_keylist_decide(true);
+        let form = ctx.active_button_stage_form_id().unwrap();
+        ctx.globals.stage_forms.entry(form).or_default();
+        let wait = ctx.observe_decide_wait().unwrap();
+        assert!(wait.primary_pointer);
+        ctx.on_mouse_move(16, 16);
+        assert_eq!(
+            ctx.on_mouse_up_observed(input::VmMouseButton::Left, true),
+            None
+        );
+        ctx.on_mouse_down_observed(input::VmMouseButton::Left, true);
+        assert_eq!(ctx.observe_decide_wait(), Some(wait));
+        assert_eq!(
+            ctx.on_mouse_up_observed(input::VmMouseButton::Left, true),
+            Some(DecidedWait {
+                generation: wait.generation,
+                action: DecideAction::PrimaryPointer,
+            }),
+        );
+        ctx.wait_for_keylist_decide(true);
+        let mut control = globals::ObjectState::default();
+        control.button.enabled = true;
+        ctx.globals
+            .stage_forms
+            .get_mut(&form)
+            .unwrap()
+            .object_lists
+            .insert(1, vec![control]);
+        assert!(!ctx.observe_decide_wait().unwrap().primary_pointer);
+        let mut budget = 0;
+        assert!(!control_free(
+            &[globals::ObjectState::default()],
+            &mut budget,
+            0
+        ));
+    }
+}

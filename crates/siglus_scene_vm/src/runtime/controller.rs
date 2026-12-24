@@ -34,6 +34,10 @@ fn action(button: usize, pointer: bool) -> Action {
 }
 
 impl Bindings {
+    pub(super) fn has_held_action(&self) -> bool {
+        self.held.iter().any(Option::is_some)
+    }
+
     pub(super) fn keyboard_event(&mut self, key: VmKey, down: bool) -> bool {
         if !self.held.contains(&Some(Action::Key(key))) || self.consumed.contains(&key) {
             return false;
