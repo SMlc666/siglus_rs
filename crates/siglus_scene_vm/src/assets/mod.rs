@@ -17,7 +17,41 @@ pub struct RgbaImage {
     pub rgba: Vec<u8>,
 }
 
-/// Load an image from disk.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn decode_scoped_raster(
+    mut source: impl std::io::Read + std::io::Seek,
+    format: image::ImageFormat,
+    max_encoded_bytes: u64,
+) -> Result<image::DynamicImage> {
+    use std::io::{BufReader, SeekFrom};
+
+    let len = source.seek(SeekFrom::End(0))?;
+    if len == 0 || len > max_encoded_bytes {
+        bail!("scoped raster encoded size is zero or exceeds {max_encoded_bytes} bytes");
+    }
+    source.rewind()?;
+    // Keep the filename-selected decoder and its normal decoding limits,
+    // while avoiding a copy of the entire encoded document.
+    Ok(image::io::Reader::with_format(BufReader::new(source), format).decode()?)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn load_native_raster(path: &Path) -> Result<image::DynamicImage> {
+    if !game_fs::scoped_provider_active() {
+        return image::open(path).with_context(|| format!("decode image {:?}", path));
+    }
+
+    // A scoped game root is a capability, not an operating-system path. Do
+    // not fall back to image::open if the active provider cannot supply it.
+    const MAX_ENCODED_RASTER_BYTES: u64 = 256 * 1024 * 1024;
+    let format = image::ImageFormat::from_path(path)?;
+    let source =
+        crate::resource::open_game_file(path).with_context(|| format!("read image {:?}", path))?;
+    decode_scoped_raster(source, format, MAX_ENCODED_RASTER_BYTES)
+        .with_context(|| format!("decode image {:?}", path))
+}
+
+/// Load an image from the selected game resources.
 ///
 /// Supported:
 /// - .g00 (decoded by our g00 decoder)
@@ -59,7 +93,7 @@ pub fn load_image_any(path: &Path, g00_frame_index: usize) -> Result<RgbaImage> 
                     .with_context(|| format!("decode image {:?}", path))?
             };
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            let img = image::open(path).with_context(|| format!("decode image {:?}", path))?;
+            let img = load_native_raster(path)?;
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
             Ok(RgbaImage {
@@ -72,6 +106,47 @@ pub fn load_image_any(path: &Path, g00_frame_index: usize) -> Result<RgbaImage> 
         }
         _ => {
             bail!("unsupported image extension: {:?}", path);
+        }
+    }
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod tests {
+    use super::decode_scoped_raster;
+    use image::{GenericImageView, ImageFormat, ImageOutputFormat};
+    use std::io::Cursor;
+
+    #[test]
+    fn scoped_stream_keeps_format_and_bounds_encoded_input() {
+        let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            3,
+            2,
+            image::Rgb([11, 31, 91]),
+        ));
+        for (format, encoder, wrong) in [
+            (ImageFormat::Png, ImageOutputFormat::Png, ImageFormat::Jpeg),
+            (
+                ImageFormat::Jpeg,
+                ImageOutputFormat::Jpeg(90),
+                ImageFormat::Png,
+            ),
+        ] {
+            let mut encoded = Cursor::new(Vec::new());
+            rgb.write_to(&mut encoded, encoder).unwrap();
+            let encoded = encoded.into_inner();
+            let budget = encoded.len() as u64;
+            let decoded = decode_scoped_raster(Cursor::new(&encoded), format, budget).unwrap();
+            assert_eq!(decoded.dimensions(), (3, 2));
+            if format == ImageFormat::Png {
+                assert_eq!(decoded.to_rgb8(), rgb.to_rgb8());
+            }
+            assert!(decode_scoped_raster(Cursor::new(&encoded), wrong, budget).is_err());
+            assert!(decode_scoped_raster(Cursor::new(&encoded[..4]), format, budget).is_err());
+            assert!(decode_scoped_raster(Cursor::new(&[]), format, budget).is_err());
+            let too_large = decode_scoped_raster(Cursor::new(&encoded), format, budget - 1)
+                .unwrap_err()
+                .to_string();
+            assert!(too_large.contains("exceeds"), "{too_large}");
         }
     }
 }
