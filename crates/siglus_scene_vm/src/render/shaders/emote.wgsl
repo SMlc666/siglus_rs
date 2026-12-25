@@ -50,10 +50,7 @@ fn native_texture_stage(input_c: vec4<f32>, blend_mode: u32) -> vec4<f32> {
 
 @fragment
 fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
-    if (input.model_position.x < input.clip_rect.x || input.model_position.y < input.clip_rect.y ||
-        input.model_position.x > input.clip_rect.z || input.model_position.y > input.clip_rect.w) {
-        discard;
-    }
+    // The shared native target-pixel scissor is set for the draw/stencil source.
     var c = textureSample(sprite_tex, sprite_sampler, input.texcoord) * input.color;
     if (input.wipe.z > 0.5) {
         c = vec4<f32>(c.rgb, clamp(c.a * input.wipe.x + input.wipe.y, 0.0, 1.0));
