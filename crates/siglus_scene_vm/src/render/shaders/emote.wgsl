@@ -61,3 +61,36 @@ fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
     }
     return c;
 }
+
+// Stencil membership is categorical. Filtering RGBA8Unorm through a
+// sampler can quantize the interpolated alpha before the cutoff (e.g.
+// 0.002678 -> 1/255 on Lavapipe). Load the same single-mip texels and
+// evaluate linear ClampToEdge alpha explicitly, matching the compute
+// renderer without changing normal color sampling or the cutoff.
+fn stencil_linear_alpha(uv: vec2<f32>) -> f32 {
+    let size = vec2<i32>(textureDimensions(sprite_tex, 0));
+    let last = size - vec2<i32>(1);
+    let cell = clamp(uv, vec2<f32>(0), vec2<f32>(1)) * vec2<f32>(size) - vec2<f32>(0.5);
+    let lo = vec2<i32>(floor(cell));
+    let fraction = fract(cell);
+    let a = clamp(lo, vec2<i32>(0), last);
+    let b = clamp(lo + vec2<i32>(1), vec2<i32>(0), last);
+    let c00 = textureLoad(sprite_tex, a, 0).a;
+    let c10 = textureLoad(sprite_tex, vec2<i32>(b.x, a.y), 0).a;
+    let c01 = textureLoad(sprite_tex, vec2<i32>(a.x, b.y), 0).a;
+    let c11 = textureLoad(sprite_tex, b, 0).a;
+    return mix(mix(c00, c10, fraction.x), mix(c01, c11, fraction.x), fraction.y);
+}
+
+@fragment
+fn fs_stencil(input: VertexOut) -> @location(0) vec4<f32> {
+    var alpha = stencil_linear_alpha(input.texcoord) * input.color.a;
+    if (input.wipe.z > 0.5) {
+        alpha = clamp(alpha * input.wipe.x + input.wipe.y, 0.0, 1.0);
+    }
+    if (alpha <= 0.003) {
+        discard;
+    }
+    // Mask pipelines never write color; native_texture_stage only affects RGB.
+    return vec4<f32>(0.0);
+}
