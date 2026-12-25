@@ -11,47 +11,58 @@ use crate::emote::EmoteRenderPacket;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-pub(crate) struct EmoteVertex {
-    pub(crate) clip_position: [f32; 2],
-    pub(crate) model_position: [f32; 2],
-    pub(crate) texcoord: [f32; 2],
-    pub(crate) color: [f32; 4],
-    pub(crate) blend_mode: f32,
-    pub(crate) clip_rect: [f32; 4],
-    pub(crate) wipe: [f32; 3],
+pub struct EmoteVertex {
+    pub clip_position: [f32; 2],
+    pub model_position: [f32; 2],
+    pub texcoord: [f32; 2],
+    pub color: [f32; 4],
+    pub blend_mode: f32,
+    pub clip_rect: [f32; 4],
+    pub wipe: [f32; 3],
+}
+
+impl EmoteVertex {
+    /// The exact 18-float packed shader layout, without reconstructing or
+    /// rounding the geometry. See EmoteDraw::blend_mode for the raw word.
+    pub fn as_shader_floats(&self) -> &[f32; 18] {
+        bytemuck::cast_ref(self)
+    }
 }
 
 /// Where a draw's texture comes from.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum EmoteTexture {
+pub enum EmoteTexture {
     Resource(u32),
     Feedback,
 }
 
 /// One sprite of an E-mote scene.
 #[derive(Debug)]
-pub(crate) struct EmoteDraw {
-    pub(crate) texture: EmoteTexture,
-    pub(crate) vertices: Vec<EmoteVertex>,
+pub struct EmoteDraw {
+    pub texture: EmoteTexture,
+    pub vertices: Vec<EmoteVertex>,
     /// Native blend mode 0..=5 (see `native_blend_index`).
-    pub(crate) blend_index: usize,
+    pub blend_index: usize,
+    /// Exact decoded blend word. The packed vertex's f32 blend attribute can
+    /// lose integer bits and is not a source for the original mode.
+    pub blend_mode: u32,
     /// Masks drawn into the stencil before the sprite; empty for none.
-    pub(crate) stencil_groups: Vec<EmoteStencilGroup>,
-    pub(crate) stencil_initial_reference: u32,
-    pub(crate) stencil_final_reference: u32,
+    pub stencil_groups: Vec<EmoteStencilGroup>,
+    pub stencil_initial_reference: u32,
+    pub stencil_final_reference: u32,
 }
 
 /// Masks of one stencil phase: 1 increments inside, 2 decrements.
 #[derive(Debug)]
-pub(crate) struct EmoteStencilGroup {
-    pub(crate) phase: u32,
-    pub(crate) sources: Vec<EmoteStencilSource>,
+pub struct EmoteStencilGroup {
+    pub phase: u32,
+    pub sources: Vec<EmoteStencilSource>,
 }
 
 #[derive(Debug)]
-pub(crate) struct EmoteStencilSource {
-    pub(crate) texture: EmoteTexture,
-    pub(crate) vertices: Vec<EmoteVertex>,
+pub struct EmoteStencilSource {
+    pub texture: EmoteTexture,
+    pub vertices: Vec<EmoteVertex>,
 }
 
 pub(crate) fn native_blend_index(blend_mode: u32) -> usize {
@@ -62,7 +73,7 @@ pub(crate) fn native_blend_index(blend_mode: u32) -> usize {
 }
 
 /// The draws that render `packet` into its object target, in order.
-pub(crate) fn plan_emote_draws(packet: &EmoteRenderPacket) -> Vec<EmoteDraw> {
+pub fn plan_emote_draws(packet: &EmoteRenderPacket) -> Vec<EmoteDraw> {
     let scene = packet.scene.as_ref();
     let visible: Vec<&EmoteStaticSprite> = scene
         .sprites
@@ -110,6 +121,7 @@ pub(crate) fn plan_emote_draws(packet: &EmoteRenderPacket) -> Vec<EmoteDraw> {
             },
             vertices,
             blend_index: native_blend_index(sprite.blend_mode),
+            blend_mode: sprite.blend_mode,
             stencil_groups,
             stencil_initial_reference: initial_reference,
             stencil_final_reference: final_reference,
