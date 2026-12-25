@@ -8,6 +8,7 @@ use bytemuck::{Pod, Zeroable};
 use eluna::{EmoteDrawFrameInfo, EmoteDrawPass, EmoteStaticScene, EmoteStaticSprite};
 
 use crate::emote::EmoteRenderPacket;
+use crate::layer::ClipRect;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -69,6 +70,148 @@ pub(crate) fn native_blend_index(blend_mode: u32) -> usize {
     match blend_mode & 0xFF0F {
         0..=5 => (blend_mode & 0xFF0F) as usize,
         _ => 0,
+    }
+}
+
+/// Project the inclusive native model clip to an exclusive integer target
+/// scissor. `make_vertex` has already applied all sprite/mesh transforms;
+/// the model-to-target map here is only the packet translation + half pixel.
+/// Never reconstruct that plane from interpolated, rounded model varyings.
+pub fn emote_target_clip(
+    packet: &EmoteRenderPacket,
+    vertices: &[EmoteVertex],
+) -> Result<ClipRect, &'static str> {
+    let Some(first) = vertices.first() else {
+        return Err("empty E-mote clip vertices");
+    };
+    let rect = first.clip_rect;
+    // The native planner assigns one model clip rectangle to the complete
+    // sprite or stencil source. Refuse inconsistent inputs rather than
+    // applying one vertex's clip to an unrelated draw.
+    if vertices.iter().any(|v| v.clip_rect != rect) {
+        return Err("inconsistent E-mote model clip rectangle");
+    }
+    project_emote_clip(
+        packet.width,
+        packet.height,
+        packet.rep_x,
+        packet.rep_y,
+        rect,
+    )
+}
+
+fn project_emote_clip(
+    width: u32,
+    height: u32,
+    rep_x: f32,
+    rep_y: f32,
+    r: [f32; 4],
+) -> Result<ClipRect, &'static str> {
+    if width == 0
+        || height == 0
+        || width > i32::MAX as u32
+        || height > i32::MAX as u32
+        || !rep_x.is_finite()
+        || !rep_y.is_finite()
+        || r.iter().any(|v| !v.is_finite())
+    {
+        return Err("invalid E-mote target clip dimensions/coordinates");
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    // At integer destination pixel (x,y), the sample is (x+.5,y+.5).
+    // Inclusive model endpoints correspond to x in [left,right] after:
+    // model_x = x + 1 - width/2 + rep_x
+    // model_y = y + 1 - height/2 - rep_y.
+    // Subtract/add the two source floats in f64 before the viewport offset.
+    let x = |v: f32| f64::from(v) - f64::from(rep_x) + w * 0.5 - 1.0;
+    let y = |v: f32| f64::from(v) + f64::from(rep_y) + h * 0.5 - 1.0;
+    let left = x(r[0]).ceil().clamp(0., w) as i32;
+    let top = y(r[1]).ceil().clamp(0., h) as i32;
+    let right = (x(r[2]).floor() + 1.).clamp(0., w) as i32;
+    let bottom = (y(r[3]).floor() + 1.).clamp(0., h) as i32;
+    if right <= left || bottom <= top {
+        return Ok(ClipRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        });
+    }
+    Ok(ClipRect {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+#[cfg(test)]
+mod clip_projection_tests {
+    use super::*;
+    fn bounds(r: ClipRect) -> [i32; 4] {
+        [r.left, r.top, r.right, r.bottom]
+    }
+    #[test]
+    fn inclusive_pixel_centers_and_fractional_packet_translation() {
+        let cases = [
+            (
+                960,
+                540,
+                0.,
+                0.,
+                [-360., -202.5, 0., 22.5],
+                [119, 67, 480, 292],
+            ),
+            (
+                1440,
+                810,
+                0.,
+                0.,
+                [-540., -303.75, 0., 33.75],
+                [179, 101, 720, 438],
+            ),
+            (
+                1281,
+                721,
+                0.375,
+                -0.625,
+                [-320.125, -179.625, 0.375, 180.875],
+                [319, 180, 640, 360 + 180],
+            ),
+        ];
+        for (w, h, x, y, r, e) in cases {
+            assert_eq!(bounds(project_emote_clip(w, h, x, y, r).unwrap()), e);
+        }
+        assert_eq!(
+            bounds(
+                project_emote_clip(1440, 810, 0., 0., [-540., -303.75, 0.00001, 33.75]).unwrap()
+            ),
+            [179, 101, 720, 438]
+        );
+        assert_eq!(
+            bounds(
+                project_emote_clip(1440, 810, 0., 0., [-540., -303.75, -0.00001, 33.75]).unwrap()
+            ),
+            [179, 101, 719, 438]
+        );
+    }
+    #[test]
+    fn clamped_empty_extent_and_invalid_inputs() {
+        let full = project_emote_clip(32, 24, 0., 0., [-1.0e30, -1.0e30, 1.0e30, 1.0e30]).unwrap();
+        assert_eq!(bounds(full), [0, 0, 32, 24]);
+        for r in [
+            [50., 0., 51., 1.],
+            [-2., -5., -3., 5.],
+            [0.1, -10., 0.1, 10.],
+            [1., 40., 2., 41.],
+        ] {
+            assert_eq!(
+                bounds(project_emote_clip(32, 24, 0., 0., r).unwrap()),
+                [0, 0, 0, 0]
+            );
+        }
+        assert!(project_emote_clip(32, 24, f32::NAN, 0., [-1., -1., 1., 1.]).is_err());
+        assert!(project_emote_clip(0, 24, 0., 0., [-1., -1., 1., 1.]).is_err());
     }
 }
 

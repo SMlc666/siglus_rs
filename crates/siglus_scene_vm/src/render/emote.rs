@@ -7,7 +7,10 @@ use eluna::{EmoteDrawFrameInfo, EmoteDrawPass, EmoteStaticScene, EmoteStaticSpri
 use wgpu::util::DeviceExt;
 
 use crate::emote::EmoteRenderPacket;
-use crate::render_plan::emote::{EmoteTexture, EmoteVertex, native_blend_index, plan_emote_draws};
+use crate::layer::ClipRect;
+use crate::render_plan::emote::{
+    EmoteTexture, EmoteVertex, emote_target_clip, native_blend_index, plan_emote_draws,
+};
 
 use super::GpuTexture;
 
@@ -81,6 +84,7 @@ struct Target {
 #[derive(Debug)]
 struct Draw {
     texture: EmoteTexture,
+    clip: ClipRect,
     vertex_buffer: wgpu::Buffer,
     vertex_count: u32,
     blend_index: usize,
@@ -92,6 +96,7 @@ struct Draw {
 #[derive(Debug)]
 struct StencilSource {
     texture: EmoteTexture,
+    clip: ClipRect,
     vertex_buffer: wgpu::Buffer,
     vertex_count: u32,
 }
@@ -267,6 +272,7 @@ impl EmoteCompositor {
                 });
                 pass.set_pipeline(&self.color_pipelines[draw.blend_index]);
                 pass.set_bind_group(0, bind_group, &[]);
+                apply_clip(&mut pass, draw.clip);
                 pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
                 pass.draw(0..draw.vertex_count, 0..1);
                 continue;
@@ -304,6 +310,7 @@ impl EmoteCompositor {
                         continue;
                     };
                     pass.set_bind_group(0, mask_bind, &[]);
+                    apply_clip(&mut pass, source.clip);
                     pass.set_vertex_buffer(0, source.vertex_buffer.slice(..));
                     pass.draw(0..source.vertex_count, 0..1);
                 }
@@ -319,6 +326,7 @@ impl EmoteCompositor {
                             continue;
                         };
                         pass.set_bind_group(0, mask_bind, &[]);
+                        apply_clip(&mut pass, source.clip);
                         pass.set_vertex_buffer(0, source.vertex_buffer.slice(..));
                         pass.draw(0..source.vertex_count, 0..1);
                     }
@@ -327,6 +335,7 @@ impl EmoteCompositor {
             pass.set_pipeline(&self.stencil_color_pipelines[draw.blend_index]);
             pass.set_stencil_reference(final_reference);
             pass.set_bind_group(0, bind_group, &[]);
+            apply_clip(&mut pass, draw.clip);
             pass.set_vertex_buffer(0, draw.vertex_buffer.slice(..));
             pass.draw(0..draw.vertex_count, 0..1);
         }
@@ -806,6 +815,15 @@ fn create_mask_pipeline(
     })
 }
 
+fn apply_clip(pass: &mut wgpu::RenderPass<'_>, clip: ClipRect) {
+    pass.set_scissor_rect(
+        clip.left as u32,
+        clip.top as u32,
+        (clip.right - clip.left) as u32,
+        (clip.bottom - clip.top) as u32,
+    );
+}
+
 fn build_draws(device: &wgpu::Device, packet: &EmoteRenderPacket) -> Result<Vec<Draw>> {
     let buffer = |vertices: &[EmoteVertex], label: &str| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -814,36 +832,46 @@ fn build_draws(device: &wgpu::Device, packet: &EmoteRenderPacket) -> Result<Vec<
             usage: wgpu::BufferUsages::VERTEX,
         })
     };
-    Ok(plan_emote_draws(packet)
-        .into_iter()
-        .map(|draw| Draw {
+    let mut draws = Vec::new();
+    for draw in plan_emote_draws(packet) {
+        let clip = emote_target_clip(packet, &draw.vertices).map_err(anyhow::Error::msg)?;
+        if clip.left == clip.right || clip.top == clip.bottom {
+            continue;
+        }
+        let mut stencil_groups = Vec::new();
+        for group in draw.stencil_groups {
+            let mut sources = Vec::new();
+            for source in group.sources {
+                let clip =
+                    emote_target_clip(packet, &source.vertices).map_err(anyhow::Error::msg)?;
+                if clip.left == clip.right || clip.top == clip.bottom {
+                    continue;
+                }
+                sources.push(StencilSource {
+                    texture: source.texture,
+                    clip,
+                    vertex_buffer: buffer(&source.vertices, "siglus-emote-stencil-vertices"),
+                    vertex_count: source.vertices.len() as u32,
+                });
+            }
+            // Even an empty source group determines the reference progression.
+            stencil_groups.push(StencilGroup {
+                phase: group.phase,
+                sources,
+            });
+        }
+        draws.push(Draw {
             texture: draw.texture,
+            clip,
             vertex_buffer: buffer(&draw.vertices, "siglus-emote-draw-vertices"),
             vertex_count: draw.vertices.len() as u32,
             blend_index: draw.blend_index,
-            stencil_groups: draw
-                .stencil_groups
-                .into_iter()
-                .map(|group| StencilGroup {
-                    phase: group.phase,
-                    sources: group
-                        .sources
-                        .into_iter()
-                        .map(|source| StencilSource {
-                            texture: source.texture,
-                            vertex_buffer: buffer(
-                                &source.vertices,
-                                "siglus-emote-stencil-vertices",
-                            ),
-                            vertex_count: source.vertices.len() as u32,
-                        })
-                        .collect(),
-                })
-                .collect(),
+            stencil_groups,
             stencil_initial_reference: draw.stencil_initial_reference,
             stencil_final_reference: draw.stencil_final_reference,
-        })
-        .collect())
+        });
+    }
+    Ok(draws)
 }
 
 #[cfg(test)]

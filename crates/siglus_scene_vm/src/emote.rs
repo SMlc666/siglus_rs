@@ -16,7 +16,8 @@ use eluna::{EmotePlayerControl, EmoteStaticScene, EmoteTextureSource, TimelinePl
 // Expose only the backend-neutral E-mote plan; general renderer internals
 // remain private. External headless renderers can consume the same draws.
 pub use crate::render_plan::emote::{
-    EmoteDraw, EmoteStencilGroup, EmoteStencilSource, EmoteTexture, EmoteVertex, plan_emote_draws,
+    EmoteDraw, EmoteStencilGroup, EmoteStencilSource, EmoteTexture, EmoteVertex, emote_target_clip,
+    plan_emote_draws,
 };
 
 mod player;
