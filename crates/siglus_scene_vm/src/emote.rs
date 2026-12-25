@@ -13,6 +13,12 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result, anyhow, bail};
 use eluna::{EmotePlayerControl, EmoteStaticScene, EmoteTextureSource, TimelinePlayMode};
 
+// Expose only the backend-neutral E-mote plan; general renderer internals
+// remain private. External headless renderers can consume the same draws.
+pub use crate::render_plan::emote::{
+    EmoteDraw, EmoteStencilGroup, EmoteStencilSource, EmoteTexture, EmoteVertex, plan_emote_draws,
+};
+
 mod player;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
