@@ -157,6 +157,9 @@ pub struct Renderer {
     vs_uniform_capacity: usize,
     vs_uniform_stride: usize,
     vs_uniform_staging: Vec<u8>,
+    // Blit commands can be interleaved with indexed sprite draws in one
+    // submission. Their uniform must never overwrite draw slot zero.
+    copy_vs_uniform_buf: wgpu::Buffer,
     zero_bone_uniform_buf: wgpu::Buffer,
 
     // Numeric keys must not own the runtime images they identify.
@@ -856,6 +859,12 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let copy_vs_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("siglus-copy-vs-uniform"),
+            size: std::mem::size_of::<VsUniform>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let zero_bone_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("siglus-zero-bone-uniform"),
             contents: bytemuck::bytes_of(&BoneUniform::zero()),
@@ -998,6 +1007,7 @@ impl Renderer {
             vs_uniform_capacity,
             vs_uniform_stride,
             vs_uniform_staging: Vec::new(),
+            copy_vs_uniform_buf,
             zero_bone_uniform_buf,
             textures: HashMap::new(),
             external_textures: HashMap::new(),
@@ -2859,7 +2869,7 @@ impl Renderer {
         };
         let vs_uniform = plain_sprite2d_uniform(uniform_width, uniform_height);
         self.queue
-            .write_buffer(&self.vs_uniform_buf, 0, bytemuck::bytes_of(&vs_uniform));
+            .write_buffer(&self.copy_vs_uniform_buf, 0, bytemuck::bytes_of(&vs_uniform));
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("siglus-copy-bg"),
             layout: &self.bind_group_layout,
@@ -2915,7 +2925,7 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 12,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.vs_uniform_buf,
+                        buffer: &self.copy_vs_uniform_buf,
                         offset: 0,
                         size: NonZeroU64::new(std::mem::size_of::<VsUniform>() as u64),
                     }),
@@ -3336,6 +3346,7 @@ impl Renderer {
             as u64
             + (self.vertex_capacity * std::mem::size_of::<VertexSprite2dData>()) as u64
             + (self.vs_uniform_stride * self.vs_uniform_capacity) as u64
+            + std::mem::size_of::<VsUniform>() as u64
             + std::mem::size_of::<BoneUniform>() as u64
             + self
                 .draw_gpu_slots
