@@ -10,16 +10,23 @@ pub enum DecideAction {
     PrimaryPointer,
 }
 
-/// A currently observed KEYLIST wait, not a completed action or full catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecideScope {
+    Hard,
+    MessageKey,
+}
+
+/// A currently observed native decide wait, not a completed action or full catalog.
 /// The generation belongs only to this VM instance; it is not a scene ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecideWait {
+    pub scope: DecideScope,
     pub generation: u64,
     pub enter: bool,
     pub primary_pointer: bool,
 }
 
-/// One normal down/up consumed by the observed hard wait's own branch.
+/// One normal down/up consumed by the observed wait's own branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecidedWait {
     pub generation: u64,
@@ -52,20 +59,38 @@ impl CommandContext {
     /// point, scheduler counter, or temporarily replaced VmWait.
     pub fn wait_for_keylist_decide(&mut self, skip_disabled: bool) {
         self.wait.wait_input_key(skip_disabled);
-        self.decide_input.enter = None;
-        self.decide_input.pointer = None;
-        let serial = self.decide_input.last_wait_sequence.saturating_add(1);
-        self.decide_input.last_wait_sequence = serial;
-        // Reserve MAX as permanent exhaustion rather than reuse a prior ID.
+        let serial = self.next_decide_generation();
         if serial < u64::MAX {
             self.wait.stamp_decide_wait(serial);
         }
     }
 
-    fn current_decide_generation(&self) -> Option<u64> {
-        self.wait
-            .exclusive_hard_decide_generation()
-            .filter(|&generation| generation == self.decide_input.last_wait_sequence)
+    /// Called only at the actual reveal-procedure pop exposing MESSAGE_KEY_WAIT.
+    pub(super) fn stamp_observed_message_key_wait(&mut self) {
+        let serial = self.next_decide_generation();
+        if serial < u64::MAX {
+            self.wait.stamp_message_key_wait(serial);
+        }
+    }
+
+    fn next_decide_generation(&mut self) -> u64 {
+        self.decide_input.enter = None;
+        self.decide_input.pointer = None;
+        let serial = self.decide_input.last_wait_sequence.saturating_add(1);
+        self.decide_input.last_wait_sequence = serial;
+        // Reserve MAX as permanent exhaustion rather than reuse a prior ID.
+        serial
+    }
+
+    fn current_decide(&self) -> Option<(DecideScope, u64)> {
+        let hard = self.wait.exclusive_hard_decide_generation();
+        let message = self.wait.exclusive_message_decide_generation();
+        match (hard, message) {
+            (Some(generation), None) => Some((DecideScope::Hard, generation)),
+            (None, Some(generation)) => Some((DecideScope::MessageKey, generation)),
+            _ => None,
+        }
+        .filter(|&(_, generation)| generation == self.decide_input.last_wait_sequence)
     }
 
     /// Inspect a conservative subset of native input offers without pumping
@@ -75,34 +100,62 @@ impl CommandContext {
     /// interception, and pointer targets that could be controls are not
     /// enumerated. A zero-offer wait is not a terminal state.
     pub fn observe_decide_wait(&self) -> Option<DecideWait> {
+        let (scope, generation) = self.offered_decide()?;
         Some(DecideWait {
-            generation: self.offered_decide_generation()?,
+            scope,
+            generation,
             enter: !self.is_vm_key_disabled(input::VmKey::Enter),
-            primary_pointer: self.closed_pointer_scope(),
+            // The message scope may have real MWND controls. Do not invent a
+            // free click target; only its independently routable Enter is admitted.
+            primary_pointer: scope == DecideScope::Hard && self.closed_pointer_scope(),
         })
     }
 
-    fn offered_decide_generation(&self) -> Option<u64> {
-        let generation = self.current_decide_generation()?;
+    fn offered_decide(&self) -> Option<(DecideScope, u64)> {
+        let (scope, generation) = self.current_decide()?;
         if !self.globals.system.active_flag
             || self.platform_shortcuts_blocked()
             || self.globals.syscom.hide_mwnd.onoff
             || self.globals.focused_stage_group.is_some()
-            || !self.bounded_message_selection_clear()
+            || !self.bounded_message_windows_without_selection()
             || self.excall_state.ex_call_flag
             || self.runtime_is_skipping()
             || self.globals.syscom.read_skip.onoff
             || self.globals.script.skip_trigger
-            || self.ui.mwnd.msg.waiting
             || self.controller.has_held_action()
         {
             return None;
         }
-        Some(generation)
+        match scope {
+            DecideScope::Hard
+                if self.globals.focused_stage_mwnd.is_some() || self.ui.mwnd.msg.waiting =>
+            {
+                return None;
+            }
+            DecideScope::MessageKey
+                if !self.ui.message_waiting()
+                    || !self.ui.message_wait_text_fully_revealed()
+                    || self.stage_button_focus.is_some()
+                    || self.globals.script.msg_nowait
+                    || self.globals.script.auto_mode_flag
+                    || self.globals.syscom.auto_mode.onoff
+                    || (self.ui.mwnd.msg.wait_for_voice
+                        && self.globals.syscom.original_config.koe_mode == 2) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        Some((scope, generation))
     }
 
     pub(super) fn bounded_message_selection_clear(&self) -> bool {
-        if self.globals.focused_stage_mwnd.is_some() || self.globals.stage_forms.len() > 16 {
+        self.globals.focused_stage_mwnd.is_none()
+            && self.bounded_message_windows_without_selection()
+    }
+
+    fn bounded_message_windows_without_selection(&self) -> bool {
+        if self.globals.stage_forms.len() > 16 {
             return false;
         }
         let mut remaining = 256;
@@ -154,11 +207,14 @@ impl CommandContext {
         if self.is_vm_key_disabled(input::VmKey::Enter) {
             return None;
         }
-        self.offered_decide_generation()
+        self.offered_decide().map(|(_, generation)| generation)
     }
 
     fn offered_pointer_scope(&self) -> Option<PointerScope> {
-        let generation = self.offered_decide_generation()?;
+        let (scope, generation) = self.offered_decide()?;
+        if scope != DecideScope::Hard {
+            return None;
+        }
         let x = u32::try_from(self.input.mouse_x).ok()?;
         let y = u32::try_from(self.input.mouse_y).ok()?;
         if x >= self.screen_w || y >= self.screen_h || !self.closed_pointer_scope() {
@@ -300,13 +356,39 @@ impl CommandContext {
         expected: Option<DecidedWait>,
     ) -> Option<DecidedWait> {
         // Called only at the live consumption branch after normal routing.
-        let admitted = expected.filter(|p| self.current_decide_generation() == Some(p.generation));
+        let admitted =
+            expected.filter(|p| self.current_decide() == Some((DecideScope::Hard, p.generation)));
         self.notify_wait_key();
         self.revalidate_decide_input_proofs();
         if self.wait.waiting_for_key() {
             return None;
         }
         admitted
+    }
+
+    /// Called from the normal keyboard/pointer release branches only, after
+    /// other real consumers have been given their usual priority. An input
+    /// merely finishing reveal, auto/skip or modal handling is not a receipt.
+    pub(super) fn dispatch_observed_decide_release(
+        &mut self,
+        expected: Option<DecidedWait>,
+    ) -> Option<DecidedWait> {
+        let message = expected.filter(|p| {
+            self.current_decide() == Some((DecideScope::MessageKey, p.generation))
+                && self.ui.message_waiting()
+                && self.ui.message_wait_text_fully_revealed()
+        });
+        if self.advance_message_wait(true) {
+            return None;
+        }
+        // Preserve the normal post-message generic notification. It may
+        // attest only its own hard scope, never the message scope.
+        let hard = self.notify_decide_release(expected);
+        if !self.wait.message_key_waiting() && !self.ui.message_waiting() {
+            message.or(hard)
+        } else {
+            hard
+        }
     }
 }
 
@@ -325,6 +407,74 @@ fn control_free(objects: &[globals::ObjectState], budget: &mut usize, depth: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message_reveal(ctx: &mut CommandContext) {
+        ctx.ui.append_message("Generated wait");
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_message_reveal_then_key();
+    }
+
+    fn promote_message(ctx: &mut CommandContext) {
+        ctx.ui.reveal_message_now();
+        let _ = ctx.wait_poll();
+        assert!(ctx.wait.message_key_waiting());
+    }
+
+    #[test]
+    fn message_decide_only_after_real_reveal_pop_and_release() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        message_reveal(&mut ctx);
+        assert_eq!(ctx.observe_decide_wait(), None);
+        promote_message(&mut ctx);
+        let first = ctx
+            .observe_decide_wait()
+            .expect("promoted message key wait");
+        assert_eq!(first.scope, DecideScope::MessageKey);
+        assert!(first.enter);
+        assert!(!first.primary_pointer);
+        assert_eq!(ctx.on_key_up_observed(input::VmKey::Enter), None);
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        assert_eq!(
+            ctx.on_key_up_observed(input::VmKey::Enter),
+            Some(DecidedWait {
+                generation: first.generation,
+                action: DecideAction::Enter
+            }),
+        );
+        assert!(!ctx.wait.message_key_waiting());
+        assert_eq!(ctx.observe_decide_wait(), None);
+        ctx.wait_for_keylist_decide(true);
+        let hard = ctx
+            .observe_decide_wait()
+            .expect("next independent hard wait");
+        assert_eq!(hard.scope, DecideScope::Hard);
+        assert!(hard.generation > first.generation);
+    }
+
+    #[test]
+    fn message_reveal_held_key_auto_and_restored_wait_are_not_receipts() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        message_reveal(&mut ctx);
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        promote_message(&mut ctx);
+        assert_eq!(ctx.on_key_up_observed(input::VmKey::Enter), None);
+
+        message_reveal(&mut ctx);
+        promote_message(&mut ctx);
+        let first = ctx.observe_decide_wait().unwrap();
+        ctx.globals.script.auto_mode_flag = true;
+        assert_eq!(ctx.observe_decide_wait(), None);
+        ctx.globals.script.auto_mode_flag = false;
+
+        let older = ctx.wait.clone();
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        assert!(ctx.on_key_up_observed(input::VmKey::Enter).is_some());
+        message_reveal(&mut ctx);
+        promote_message(&mut ctx);
+        assert!(ctx.observe_decide_wait().unwrap().generation > first.generation);
+        ctx.wait = older;
+        assert_eq!(ctx.observe_decide_wait(), None);
+    }
 
     #[test]
     fn restored_older_wait_and_exhausted_serial_do_not_offer() {
