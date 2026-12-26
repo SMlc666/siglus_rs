@@ -20,6 +20,70 @@ use crate::layer::{
 use crate::mesh3d::{MeshAsset, load_mesh_asset};
 use crate::render_math::sprite_draw_polygon;
 
+/// The effective per-sprite wipe material shared by native render backends.
+/// A resolved secondary source is distinct from a requested (possibly absent)
+/// handle. Single-source techniques deliberately receive zero for parameter 3.
+#[derive(Debug, Clone, Copy)]
+pub struct SpriteWipeMaterial<'a> {
+    pub raw_mode: u8,
+    pub effect_code: u8,
+    pub params: [f32; 4],
+    pub source: Option<&'a ImageHandle>,
+    pub auxiliary_row: f32,
+    pub auxiliary_direction: f32,
+}
+
+pub fn plan_sprite_wipe<'a>(
+    sprite: &'a crate::layer::Sprite,
+    images: &ImageManager,
+) -> SpriteWipeMaterial<'a> {
+    let source = sprite
+        .wipe_src_image_id
+        .as_ref()
+        .filter(|id| images.get(id).is_some());
+    let mut params = sprite.wipe_fx_params;
+    let dual_source = sprite.wipe_fx_mode >= 10;
+    if !dual_source {
+        params[3] = 0.0;
+    }
+    SpriteWipeMaterial {
+        raw_mode: sprite.wipe_fx_mode,
+        effect_code: if wipe_special_for_sprite(sprite, source.is_some()).is_some() {
+            sprite.wipe_fx_mode
+        } else {
+            0
+        },
+        params,
+        source,
+        auxiliary_row: sprite.tonecurve_row,
+        auxiliary_direction: if dual_source {
+            sprite.tonecurve_sat
+        } else {
+            0.0
+        },
+    }
+}
+
+impl SpriteWipeMaterial<'_> {
+    fn effects6(self) -> [f32; 4] {
+        [
+            self.raw_mode as f32,
+            self.params[0],
+            self.params[1],
+            self.params[2],
+        ]
+    }
+
+    fn effects7(self, blend_code: f32) -> [f32; 4] {
+        [
+            self.params[3],
+            if self.source.is_some() { 1.0 } else { 0.0 },
+            blend_code,
+            self.auxiliary_direction,
+        ]
+    }
+}
+
 /// The target a frame's sprites are planned for.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PlanTarget {
@@ -192,11 +256,8 @@ impl FramePlanner {
                 .as_ref()
                 .and_then(|id| images.get(id))
                 .is_some();
-            let has_wipe_src = sprite
-                .wipe_src_image_id
-                .as_ref()
-                .and_then(|id| images.get(id))
-                .is_some();
+            let sprite_wipe = plan_sprite_wipe(sprite, images);
+            let has_wipe_src = sprite_wipe.source.is_some();
             let has_fog_tex = sprite
                 .fog_texture_image_id
                 .as_ref()
@@ -215,12 +276,7 @@ impl FramePlanner {
                 sprite.tonecurve_row,
                 sprite.tonecurve_sat,
             ];
-            let effects6 = [
-                sprite.wipe_fx_mode as f32,
-                sprite.wipe_fx_params[0],
-                sprite.wipe_fx_params[1],
-                sprite.wipe_fx_params[2],
-            ];
+            let effects6 = sprite_wipe.effects6();
             let blend_code = match sprite.blend {
                 SpriteBlend::Normal => 0.0,
                 SpriteBlend::Add => 1.0,
@@ -229,16 +285,7 @@ impl FramePlanner {
                 SpriteBlend::Screen => 4.0,
                 SpriteBlend::Overlay => 5.0,
             };
-            let effects7 = if sprite.wipe_fx_mode >= 10 {
-                [
-                    sprite.wipe_fx_params[3],
-                    if has_wipe_src { 1.0 } else { 0.0 },
-                    blend_code,
-                    sprite.tonecurve_sat,
-                ]
-            } else {
-                [0.0, if has_wipe_src { 1.0 } else { 0.0 }, blend_code, 0.0]
-            };
+            let effects7 = sprite_wipe.effects7(blend_code);
             let effects8 = [
                 sprite.light_diffuse[0],
                 sprite.light_diffuse[1],
@@ -660,11 +707,7 @@ impl FramePlanner {
                             } else {
                                 None
                             },
-                            wipe_src_image_id: if has_wipe_src {
-                                sprite.wipe_src_image_id.clone()
-                            } else {
-                                None
-                            },
+                            wipe_src_image_id: sprite_wipe.source.cloned(),
                             range: base..base + added,
                             scissor,
                             pipeline_key: batch_pipeline_key,
@@ -847,11 +890,7 @@ impl FramePlanner {
                 } else {
                     None
                 },
-                wipe_src_image_id: if has_wipe_src {
-                    sprite.wipe_src_image_id.clone()
-                } else {
-                    None
-                },
+                wipe_src_image_id: sprite_wipe.source.cloned(),
                 range: base..self.verts.len() as u32,
                 scissor,
                 pipeline_key,

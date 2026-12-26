@@ -49,6 +49,8 @@ pub mod render_math;
 #[cfg(feature = "runtime")]
 pub(crate) mod render_plan;
 #[cfg(feature = "runtime")]
+pub use render_plan::{SpriteWipeMaterial, plan_sprite_wipe};
+#[cfg(feature = "runtime")]
 pub mod resource;
 #[cfg(feature = "runtime")]
 pub mod runtime;
