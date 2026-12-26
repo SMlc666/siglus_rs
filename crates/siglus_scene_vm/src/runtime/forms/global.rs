@@ -2031,7 +2031,7 @@ fn dispatch_global_message_command(
         }
         constants::elm_value::GLOBAL_GET_LAST_SEL_MSG => {
             ctx.push(Value::Str(
-                ctx.globals.syscom.system_extra_str_value.clone(),
+                ctx.globals.syscom.last_selection_message.clone(),
             ));
             Ok(true)
         }
@@ -2070,7 +2070,6 @@ fn dispatch_global_message_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_CLEAR_MSGBK => {
-            ctx.ui.clear_message();
             let form_id = ctx.ids.form_global_msgbk;
             if form_id != 0 {
                 ctx.globals.msgbk_forms.entry(form_id).or_default().clear();
@@ -2126,6 +2125,11 @@ fn dispatch_global_message_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_R | constants::elm_value::GLOBAL_PAGE => {
+            if form_id as i32 == constants::elm_value::GLOBAL_R && ctx.globals.script.ignore_r_flag
+            {
+                push_global_message_ok(ctx);
+                return Ok(true);
+            }
             if (form_id as i32) == constants::elm_value::GLOBAL_PAGE {
                 ctx.ui.begin_wait_page_message();
             } else {
@@ -2193,6 +2197,7 @@ pub fn dispatch_global_form(
             fade_out: false,
             leave_msgbk: false,
             save_id: 0,
+            save_tid: None,
         });
         ctx.globals.syscom.menu_open = false;
         // Let the host save persistent state and exit before the next instruction.
@@ -2248,6 +2253,7 @@ pub fn dispatch_global_form(
                 fade_out: false,
                 leave_msgbk: false,
                 save_id: 0,
+                save_tid: None,
             });
         } else {
             ctx.pending_scene_restart = None;
@@ -2258,6 +2264,7 @@ pub fn dispatch_global_form(
                 fade_out: true,
                 leave_msgbk: false,
                 save_id: 0,
+                save_tid: None,
             });
         }
         ctx.globals.syscom.menu_open = false;

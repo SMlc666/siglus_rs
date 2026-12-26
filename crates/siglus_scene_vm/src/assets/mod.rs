@@ -1,6 +1,8 @@
 pub mod g00;
 
+#[cfg(feature = "runtime")]
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "runtime")]
 use std::path::Path;
 
 /// A decoded RGBA image.
@@ -17,7 +19,7 @@ pub struct RgbaImage {
     pub rgba: Vec<u8>,
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn decode_scoped_raster(
     mut source: impl std::io::Read + std::io::Seek,
     format: image::ImageFormat,
@@ -35,7 +37,7 @@ fn decode_scoped_raster(
     Ok(image::io::Reader::with_format(BufReader::new(source), format).decode()?)
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn load_native_raster(path: &Path) -> Result<image::DynamicImage> {
     if !game_fs::scoped_provider_active() {
         return image::open(path).with_context(|| format!("decode image {:?}", path));
@@ -51,6 +53,7 @@ fn load_native_raster(path: &Path) -> Result<image::DynamicImage> {
         .with_context(|| format!("decode image {:?}", path))
 }
 
+#[cfg(feature = "runtime")]
 /// Load an image from the selected game resources.
 ///
 /// Supported:
@@ -110,7 +113,7 @@ pub fn load_image_any(path: &Path, g00_frame_index: usize) -> Result<RgbaImage> 
     }
 }
 
-#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(all(test, feature = "runtime", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests {
     use super::decode_scoped_raster;
     use image::{GenericImageView, ImageFormat, ImageOutputFormat};

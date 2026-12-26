@@ -1349,8 +1349,10 @@ mod streaming_tests {
         } else {
             drop(ctx);
         }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Arc::strong_count(&source) > 1 && Instant::now() < deadline {
+        // This is a wall-clock test for the asynchronous decoder, even
+        // when the VM's virtual clock is paused and deliberately not driven.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while Arc::strong_count(&source) > 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
@@ -1358,6 +1360,37 @@ mod streaming_tests {
             1,
             "old BGM decoder leaked after shutdown"
         );
+    }
+
+    #[cfg(feature = "pull-audio")]
+    #[test]
+    fn held_pull_output_plays_replacement_and_silences_on_drop() {
+        use kira::sound::static_sound::StaticSoundData;
+
+        let mut audio = AudioHub::new_with_sample_rate(44_100);
+        let output = audio.pull_output();
+        let signal = StaticSoundData {
+            sample_rate: 44_100,
+            frames: Arc::from(vec![kira::Frame::new(0.25, -0.125); 512]),
+            settings: Default::default(),
+            slice: None,
+        };
+        let mut samples = [0.0; 256];
+        let _old = audio.play_static(TrackKind::Se, signal.clone()).unwrap();
+        assert_eq!(output.pull_f32(&mut samples, 2), 128);
+        assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+
+        audio.reset();
+        assert_eq!(audio.sample_rate(), 44_100);
+        assert_eq!(output.pull_f32(&mut samples, 2), 128);
+        assert!(samples.iter().all(|&sample| sample == 0.0));
+        let _replacement = audio.play_static(TrackKind::Se, signal).unwrap();
+        assert_eq!(output.pull_f32(&mut samples, 2), 128);
+        assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+
+        drop(audio);
+        assert_eq!(output.pull_f32(&mut samples, 2), 128);
+        assert!(samples.iter().all(|&sample| sample == 0.0));
     }
 
     #[test]

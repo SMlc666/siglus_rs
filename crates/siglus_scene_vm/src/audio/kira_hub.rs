@@ -14,11 +14,14 @@ use anyhow::{Context, Result, anyhow};
 use kira::Volume;
 #[cfg(all(
     not(feature = "pull-audio"),
+    not(test),
     not(any(target_os = "horizon", target_os = "vita"))
 ))]
 use kira::manager::backend::DefaultBackend as PlatformBackend;
 #[cfg(feature = "pull-audio")]
 use kira::manager::backend::Renderer;
+#[cfg(all(test, not(feature = "pull-audio"), not(any(target_os = "horizon", target_os = "vita"))))]
+use kira::manager::backend::mock::MockBackend as PlatformBackend;
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,6 +63,18 @@ pub struct AudioHub {
     pcm_master: u8,
     koe_master: u8,
     mov_master: u8,
+}
+
+// The mock has no device callback. Drain queued stop commands before dropping
+// the manager so the decoder thread releases its stream, just as on a device.
+#[cfg(all(test, not(feature = "pull-audio"), not(any(target_os = "horizon", target_os = "vita"))))]
+impl Drop for AudioHub {
+    fn drop(&mut self) {
+        if let Some(manager) = self.manager.as_mut() {
+            manager.backend_mut().on_start_processing();
+            let _ = manager.backend_mut().process();
+        }
+    }
 }
 
 impl fmt::Debug for AudioHub {
@@ -110,11 +125,14 @@ impl AudioHub {
         };
 
         #[cfg(not(feature = "pull-audio"))]
-        let manager = if cfg!(feature = "virtual-clock") {
+        // Non-pull virtual-clock replays must not use a live device. The
+        // asset-free runtime unit tests use the upstream mock backend.
+        let manager = if cfg!(feature = "virtual-clock")
+            && !cfg!(all(test, not(any(target_os = "horizon", target_os = "vita")))) {
             Err(anyhow!("virtual clock: audio off"))
         } else {
             AudioManager::<PlatformBackend>::new(AudioManagerSettings::default())
-                .map_err(|e| anyhow!("{e}"))
+                .map_err(|e| anyhow!("{e:?}"))
         };
 
         match manager {
@@ -180,9 +198,10 @@ impl AudioHub {
     pub fn reset(&mut self) {
         #[cfg(feature = "pull-audio")]
         {
-            if let Ok(mut slot) = self.renderer_slot.lock() {
-                *slot = None;
-            }
+            // Shut down the old owner before installing the replacement on
+            // the host's retained output slot. The backend drains queued
+            // immediate stops and detaches its renderer.
+            drop(self.manager.take());
             *self = Self::with_backend(self.sample_rate, Arc::clone(&self.renderer_slot));
         }
         #[cfg(not(feature = "pull-audio"))]
