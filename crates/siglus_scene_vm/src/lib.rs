@@ -50,7 +50,7 @@ pub mod render_math;
 #[cfg(feature = "runtime")]
 pub(crate) mod render_plan;
 #[cfg(feature = "runtime")]
-pub use render_plan::GeneratedWipeMaskCache;
+pub use render_plan::{GeneratedWipeMaskCache, PageWipeDraw, PageWipeVertex, build_page_wipe_draws};
 #[cfg(feature = "runtime")]
 pub mod resource;
 #[cfg(feature = "runtime")]
