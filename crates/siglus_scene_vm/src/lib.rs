@@ -30,6 +30,7 @@ pub mod audio;
 pub mod emote;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[cfg(feature = "runtime")]
+#[cfg(not(feature = "configured-only-resources"))]
 pub mod emote_key;
 #[cfg(feature = "runtime")]
 pub mod image_manager;

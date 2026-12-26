@@ -10,6 +10,7 @@
 //! - optional Siglus LZSS unpack
 
 use std::collections::BTreeMap;
+#[cfg(not(feature = "configured-only-resources"))]
 use std::env;
 use std::path::Path;
 
@@ -69,6 +70,7 @@ impl GameexeDecodeOptions {
         } else {
             opt.exe_key16 = crate::key_toml::load_key16_from_project_dir(project_dir)?;
         }
+        #[cfg(not(feature = "configured-only-resources"))]
         apply_env_overrides(&mut opt)?;
         Ok(opt)
     }
@@ -447,6 +449,18 @@ pub fn decode_gameexe_dat_bytes(
     raw: &[u8],
     opt: &GameexeDecodeOptions,
 ) -> Result<(String, GameexeDecodeReport)> {
+    #[cfg(feature = "configured-only-resources")]
+    if raw.len() >= 8 && raw[..4] == [0; 4] {
+        // A recognized original header explicitly declares required
+        // resource configuration. Never retry a rejected header as a
+        // different format in this opt-in mode.
+        if raw[4..8] != [0; 4] && opt.exe_key16.is_none() {
+            bail!("Gameexe.dat requires explicit resource configuration");
+        }
+        return decode_gameexe_with_header(raw, opt);
+    }
+
+    #[cfg(not(feature = "configured-only-resources"))]
     if let Ok(v) = decode_gameexe_with_header(raw, opt) {
         return Ok(v);
     }
@@ -593,6 +607,7 @@ fn build_chain(opt: &GameexeDecodeOptions) -> Result<(AngouChain, Vec<(AngouStep
     Ok((chain, applied))
 }
 
+#[cfg(not(feature = "configured-only-resources"))]
 fn apply_env_overrides(opt: &mut GameexeDecodeOptions) -> Result<()> {
     if let Ok(hex) = env::var("SIGLUS_EXE_ANGOU_HEX") {
         let bytes = crate::angou::parse_hex_bytes(&hex)?;
@@ -718,6 +733,30 @@ fn looks_like_gameexe(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "configured-only-resources")]
+    #[test]
+    fn configured_only_declared_header_has_no_fallback() {
+        let plain =
+            b"#SCREEN_SIZE=160,120\r\n#START_SCENE=\"start\",0\r\n#MENU_SCENE=\"start\",0\r\n";
+        let mut opt = GameexeDecodeOptions::default();
+        assert!(decode_gameexe_dat_bytes(plain, &opt).is_ok());
+        // Only test-authored material and payload, never a game key.
+        let dummy = [0x5a; 16];
+        let mut raw = vec![0; 8];
+        raw[4..8].copy_from_slice(&1_i32.to_le_bytes());
+        raw.extend_from_slice(plain);
+        xor_cycle_in_place(&mut raw[8..], &dummy);
+        opt.game_angou_code = None;
+        assert!(decode_gameexe_dat_bytes(&raw, &opt).is_err());
+        opt.exe_key16 = Some([0xa5; 16]);
+        assert!(decode_gameexe_dat_bytes(&raw, &opt).is_err());
+        opt.exe_key16 = Some(dummy);
+        assert_eq!(
+            decode_gameexe_dat_bytes(&raw, &opt).unwrap().0,
+            std::str::from_utf8(plain).unwrap()
+        );
+    }
 
     #[test]
     fn lookup_accepts_hash_and_spaced_keys() {

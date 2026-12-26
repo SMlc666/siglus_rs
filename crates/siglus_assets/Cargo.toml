@@ -8,6 +8,7 @@ license = "MPL-2.0"
 
 [features]
 default = []
+configured-only-resources = []
 nfs = ["dep:game-network", "game-network/nfs"]
 smb = ["dep:game-network", "game-network/smb"]
 

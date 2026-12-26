@@ -17,6 +17,7 @@ device-audio = ["runtime", "kira/cpal"]
 desktop-controller = ["runtime", "dep:gilrs"]
 desktop-icon = ["runtime"]
 pull-audio = ["runtime"]
+configured-only-resources = ["runtime", "siglus_assets/configured-only-resources"]
 g00 = ["dep:anyhow", "dep:image", "dep:siglus_assets"]
 runtime = [
     "g00", "dep:rustc-hash", "dep:clap", "dep:bytemuck",
