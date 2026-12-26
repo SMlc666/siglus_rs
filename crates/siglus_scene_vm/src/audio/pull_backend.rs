@@ -35,6 +35,7 @@ impl Default for PullBackendSettings {
 
 pub struct PullAudioBackend {
     renderer_slot: Arc<Mutex<Option<Renderer>>>,
+    owns_renderer: bool,
 }
 
 impl Backend for PullAudioBackend {
@@ -46,6 +47,7 @@ impl Backend for PullAudioBackend {
         Ok((
             Self {
                 renderer_slot: settings.renderer_slot,
+                owns_renderer: false,
             },
             rate,
         ))
@@ -56,8 +58,34 @@ impl Backend for PullAudioBackend {
             .renderer_slot
             .lock()
             .map_err(|_| "pull audio renderer mutex poisoned")?;
+        if self.owns_renderer || slot.is_some() {
+            return Err("pull audio renderer slot already occupied");
+        }
         *slot = Some(renderer);
+        self.owns_renderer = true;
         Ok(())
+    }
+}
+
+impl Drop for PullAudioBackend {
+    fn drop(&mut self) {
+        if !self.owns_renderer {
+            return;
+        }
+        // Detach from host pulls first. No mixer processing or decoder work
+        // happens while holding the shared output lock.
+        let old = match self.renderer_slot.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(mut renderer) = old {
+            // BGM's Drop queued immediate stops. A pull backend has no
+            // device callback to apply them when the host stops pulling.
+            // As with the mock backend, one discarded sample publishes the
+            // stopped state to the decoder thread before releasing it.
+            renderer.on_start_processing();
+            let _ = renderer.process();
+        }
     }
 }
 
@@ -92,4 +120,33 @@ pub fn pull_renderer_f32(
         }
     }
     frames
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kira::manager::{AudioManager, AudioManagerSettings};
+
+    #[test]
+    fn failing_second_owner_does_not_clear_live_renderer() {
+        let slot = Arc::new(Mutex::new(None));
+        let make = || AudioManager::<PullAudioBackend>::new(AudioManagerSettings {
+            backend_settings: PullBackendSettings {
+                sample_rate: 48_000,
+                renderer_slot: Arc::clone(&slot),
+            },
+            ..Default::default()
+        });
+        let first = make().unwrap();
+        assert!(slot.lock().unwrap().is_some());
+        assert!(make().is_err());
+        assert!(slot.lock().unwrap().is_some());
+        drop(first);
+        assert!(slot.lock().unwrap().is_none());
+        let replacement = make().unwrap();
+        assert!(slot.lock().unwrap().is_some());
+        drop(replacement);
+        assert!(slot.lock().unwrap().is_none());
+    }
 }
