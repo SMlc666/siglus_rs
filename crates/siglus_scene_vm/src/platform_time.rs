@@ -16,23 +16,68 @@ pub use web_time::Instant;
 pub use std::time::Instant;
 
 #[cfg(feature = "virtual-clock")]
-pub use virtual_clock::{Instant, advance_virtual_clock};
+pub use virtual_clock::{Instant, ScopedVirtualClock, advance_virtual_clock};
 
 /// A monotonic clock that only moves when told to, with the parts of
 /// `std::time::Instant`'s API the engine uses: VM replays then run the same
 /// on every machine and at any speed.
 #[cfg(feature = "virtual-clock")]
 mod virtual_clock {
+    use std::cell::RefCell;
     use std::ops::{Add, AddAssign, Sub, SubAssign};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     /// Nanoseconds since the virtual epoch; starts at one day so that
     /// subtracting small durations from `now()` stays valid.
-    static NOW_NS: AtomicU64 = AtomicU64::new(86_400_000_000_000);
+    const EPOCH_NS: u64 = 86_400_000_000_000;
+    // Keep the existing process clock for standalone replays and callers
+    // that have not selected an embedded VM clock.
+    static NOW_NS: AtomicU64 = AtomicU64::new(EPOCH_NS);
+
+    thread_local! {
+        static ACTIVE_CLOCK: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
+    }
+
+    /// One embedded VM's existing virtual clock, selected only for an owned
+    /// synchronous runtime call. No audio/device or wall-clock time uses it.
+    #[derive(Clone, Debug)]
+    pub struct ScopedVirtualClock(Arc<AtomicU64>);
+
+    impl Default for ScopedVirtualClock {
+        fn default() -> Self {
+            Self(Arc::new(AtomicU64::new(EPOCH_NS)))
+        }
+    }
+
+    impl ScopedVirtualClock {
+        /// Nest safely across host callbacks, and restore the prior clock
+        /// on normal return or unwinding. Unscoped callers remain unchanged.
+        pub fn with_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+            struct Restore(Option<Arc<AtomicU64>>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    ACTIVE_CLOCK.with(|active| {
+                        active.replace(self.0.take());
+                    });
+                }
+            }
+            let previous = ACTIVE_CLOCK.with(|active| active.replace(Some(Arc::clone(&self.0))));
+            let _restore = Restore(previous);
+            f()
+        }
+    }
+
+    fn with_now<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
+        ACTIVE_CLOCK.with(|active| {
+            let active = active.borrow();
+            f(active.as_deref().unwrap_or(&NOW_NS))
+        })
+    }
 
     pub fn advance_virtual_clock(by: Duration) {
-        NOW_NS.fetch_add(by.as_nanos() as u64, Ordering::SeqCst);
+        with_now(|now| now.fetch_add(by.as_nanos() as u64, Ordering::SeqCst));
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -40,7 +85,7 @@ mod virtual_clock {
 
     impl Instant {
         pub fn now() -> Self {
-            Self(NOW_NS.load(Ordering::SeqCst))
+            Self(with_now(|now| now.load(Ordering::SeqCst)))
         }
 
         pub fn elapsed(&self) -> Duration {
@@ -98,6 +143,65 @@ mod virtual_clock {
         type Output = Duration;
         fn sub(self, other: Instant) -> Duration {
             self.saturating_duration_since(other)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn scoped_virtual_clock_nested_and_unwind_restore() {
+            let a = ScopedVirtualClock::default();
+            let b = ScopedVirtualClock::default();
+            // The process clock may be used by other parallel unit tests.
+            // Check identity, not a concurrent global timestamp.
+            assert!(with_now(|now| std::ptr::eq(now, &NOW_NS)));
+            a.with_scope(|| {
+                let start = Instant::now();
+                advance_virtual_clock(Duration::from_millis(16));
+                b.with_scope(|| {
+                    assert_eq!(Instant::now().0, EPOCH_NS);
+                    advance_virtual_clock(Duration::from_millis(48));
+                });
+                assert_eq!(start.elapsed(), Duration::from_millis(16));
+                let result = std::panic::catch_unwind(|| {
+                    b.with_scope(|| {
+                        advance_virtual_clock(Duration::from_millis(2));
+                        panic!("synthetic scoped unwind");
+                    });
+                });
+                assert!(result.is_err());
+                assert_eq!(start.elapsed(), Duration::from_millis(16));
+                a.with_scope(|| advance_virtual_clock(Duration::from_millis(1)));
+                assert_eq!(start.elapsed(), Duration::from_millis(17));
+            });
+            assert!(with_now(|now| std::ptr::eq(now, &NOW_NS)));
+            a.with_scope(|| assert_eq!(Instant::now().0, EPOCH_NS + 17_000_000));
+            b.with_scope(|| assert_eq!(Instant::now().0, EPOCH_NS + 50_000_000));
+        }
+
+        #[test]
+        fn scoped_virtual_clock_does_not_leak_to_other_threads() {
+            let a = ScopedVirtualClock::default();
+            a.with_scope(|| {
+                advance_virtual_clock(Duration::from_millis(31));
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        assert!(with_now(|now| std::ptr::eq(now, &NOW_NS)));
+                        let b = ScopedVirtualClock::default();
+                        b.with_scope(|| {
+                            assert_eq!(Instant::now().0, EPOCH_NS);
+                            advance_virtual_clock(Duration::from_millis(99));
+                        });
+                        assert!(with_now(|now| std::ptr::eq(now, &NOW_NS)));
+                    })
+                    .join()
+                    .unwrap();
+                });
+                assert_eq!(Instant::now().0, EPOCH_NS + 31_000_000);
+            });
+            assert!(with_now(|now| std::ptr::eq(now, &NOW_NS)));
         }
     }
 }
