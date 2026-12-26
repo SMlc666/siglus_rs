@@ -204,6 +204,22 @@ impl ScenePckDecodeOptions {
     }
 }
 
+#[cfg(feature = "configured-only-resources")]
+fn require_configured_scene_material(
+    header: &PackScnHeader,
+    opt: &ScenePckDecodeOptions,
+) -> Result<()> {
+    if header.scn_data_exe_angou_mod != 0
+        && opt
+            .exe_angou_element
+            .as_ref()
+            .is_none_or(|key| key.len() != 16)
+    {
+        bail!("Scene.pck requires valid explicit resource configuration");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct ScenePck {
     pub buf: Arc<Vec<u8>>,
@@ -592,6 +608,8 @@ impl ScenePck {
         }
         let has_signature = tmp.len() >= 8 && &tmp[0..8] == b"pack_scn";
         let header = PackScnHeader::read(&tmp, 0, has_signature)?;
+        #[cfg(feature = "configured-only-resources")]
+        require_configured_scene_material(&header, opt)?;
         let scn_data_list_ofs = header.scn_data_list_ofs as usize;
         if scn_data_list_ofs > tmp.len() {
             bail!("scene_pck: scn_data_list_ofs out of bounds");
@@ -823,6 +841,8 @@ impl ScenePck {
         }
         let has_signature = tmp.len() >= 8 && &tmp[0..8] == b"pack_scn";
         let header = PackScnHeader::read(&tmp, 0, has_signature)?;
+        #[cfg(feature = "configured-only-resources")]
+        require_configured_scene_material(&header, opt)?;
         let scn_data_list_ofs = header.scn_data_list_ofs as usize;
         if scn_data_list_ofs > tmp.len() {
             bail!("scene_pck: scn_data_list_ofs out of bounds");
@@ -1143,6 +1163,28 @@ mod scene_name_lookup_tests {
             scn_data_cnt: 0,
             scn_data_exe_angou_mod: 0,
             original_source_header_size: 0,
+        }
+    }
+
+    #[cfg(feature = "configured-only-resources")]
+    #[test]
+    fn configured_only_declared_pack_refuses_missing_or_invalid_material() {
+        let mut raw = vec![0; 23 * 4];
+        raw[..4].copy_from_slice(&92_i32.to_le_bytes());
+        raw[21 * 4..22 * 4].copy_from_slice(&1_i32.to_le_bytes());
+        for material in [None, Some(vec![0])] {
+            let opt = ScenePckDecodeOptions {
+                exe_angou_element: material,
+                ..Default::default()
+            };
+            let lazy = ScenePck::load_lazy_from_bytes(raw.clone(), &opt).unwrap_err();
+            let rebuilt = ScenePck::load_and_rebuild_from_bytes(raw.clone(), &opt).unwrap_err();
+            assert!(lazy.to_string().contains("requires valid explicit resource configuration"));
+            assert!(
+                rebuilt
+                    .to_string()
+                    .contains("requires valid explicit resource configuration")
+            );
         }
     }
 

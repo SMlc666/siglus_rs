@@ -864,17 +864,26 @@ pub fn load_project_emote_key(project_dir: &Path) -> Result<Option<u32>> {
     Ok(load_project_key_toml(project_dir)?.and_then(|cfg| cfg.emote_key))
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(feature = "configured-only-resources"),
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 static PROJECT_EXE_KEY_CACHE: std::sync::OnceLock<
     std::sync::Mutex<HashMap<PathBuf, Option<[u8; 16]>>>,
 > = std::sync::OnceLock::new();
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(feature = "configured-only-resources"),
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 fn project_exe_key_cache() -> &'static std::sync::Mutex<HashMap<PathBuf, Option<[u8; 16]>>> {
     PROJECT_EXE_KEY_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(feature = "configured-only-resources"),
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 fn cache_project_exe_key(project_dir: &Path, key: Option<[u8; 16]>) -> Option<[u8; 16]> {
     let mut cache = project_exe_key_cache()
         .lock()
@@ -883,7 +892,10 @@ fn cache_project_exe_key(project_dir: &Path, key: Option<[u8; 16]>) -> Option<[u
     key
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(feature = "configured-only-resources"),
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 fn cached_project_exe_key(project_dir: &Path) -> Option<Option<[u8; 16]>> {
     let cache = project_exe_key_cache()
         .lock()
@@ -917,7 +929,10 @@ pub fn project_needs_exe_key(project_dir: &Path) -> Result<bool> {
         .map_err(anyhow::Error::msg)
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(
+    not(feature = "configured-only-resources"),
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
 fn resolve_project_exe_key(project_dir: &Path) -> Option<[u8; 16]> {
     if let Some(cached) = cached_project_exe_key(project_dir) {
         return cached;
@@ -1121,9 +1136,29 @@ fn resolve_project_exe_key(project_dir: &Path) -> Option<[u8; 16]> {
 pub fn load_scene_pck_decode_options(
     project_dir: &Path,
 ) -> Result<siglus_assets::scene_pck::ScenePckDecodeOptions> {
-    #[cfg(any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        target_os = "horizon"
+    #[cfg(feature = "configured-only-resources")]
+    {
+        // Read only explicit configuration through the existing scoped
+        // game provider. No EXE inspection or automatic recovery.
+        let cfg = load_project_key_toml(project_dir)
+            .map_err(|_| anyhow::anyhow!("invalid or unreadable explicit resource configuration"))?;
+        Ok(siglus_assets::scene_pck::ScenePckDecodeOptions {
+            exe_angou_element: cfg
+                .as_ref()
+                .and_then(|cfg| cfg.exe_key16)
+                .map(|key| key.to_vec()),
+            easy_angou_code: Some(siglus_assets::keys::SCENE_KEY.to_vec()),
+            string_encryption_override: cfg
+                .map(|cfg| cfg.override_string_encryption)
+                .unwrap_or_default(),
+        })
+    }
+    #[cfg(all(
+        not(feature = "configured-only-resources"),
+        any(
+            all(target_arch = "wasm32", target_os = "unknown"),
+            target_os = "horizon"
+        )
     ))]
     {
         // Horizon must not enter the desktop resource-key recovery path: it
@@ -1134,6 +1169,7 @@ pub fn load_scene_pck_decode_options(
     }
 
     #[cfg(all(
+        not(feature = "configured-only-resources"),
         not(target_os = "horizon"),
         not(all(target_arch = "wasm32", target_os = "unknown"))
     ))]
@@ -1152,11 +1188,20 @@ pub fn load_scene_pck_decode_options(
 pub fn load_gameexe_decode_options(
     project_dir: &Path,
 ) -> Result<siglus_assets::gameexe::GameexeDecodeOptions> {
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    #[cfg(any(
+        feature = "configured-only-resources",
+        all(target_arch = "wasm32", target_os = "unknown")
+    ))]
     {
         let mut opt = siglus_assets::gameexe::GameexeDecodeOptions::default();
         opt.game_angou_code = Some(siglus_assets::keys::GAMEEXE_KEY.to_vec());
-        if let Some(cfg) = load_project_key_toml(project_dir)? {
+        let cfg = load_project_key_toml(project_dir);
+        #[cfg(feature = "configured-only-resources")]
+        let cfg = cfg
+            .map_err(|_| anyhow::anyhow!("invalid or unreadable explicit resource configuration"))?;
+        #[cfg(not(feature = "configured-only-resources"))]
+        let cfg = cfg?;
+        if let Some(cfg) = cfg {
             opt.exe_key16 = cfg.exe_key16;
             opt.base_angou_code = cfg.base_angou_code;
             if cfg.game_angou_code.is_some() {
@@ -1169,7 +1214,10 @@ pub fn load_gameexe_decode_options(
         Ok(opt)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(
+        not(feature = "configured-only-resources"),
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     {
         let recovered_or_configured = resolve_project_exe_key(project_dir);
         match siglus_assets::gameexe::GameexeDecodeOptions::from_project_dir(project_dir) {
