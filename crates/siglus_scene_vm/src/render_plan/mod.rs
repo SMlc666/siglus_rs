@@ -924,6 +924,53 @@ pub(crate) struct WipeMaskCacheKey {
     pub(crate) seed: u32,
 }
 
+impl WipeMaskCacheKey {
+    pub(crate) fn for_plan(wipe: &WipeRenderPlan, width: u32, height: u32) -> Self {
+        Self {
+            wipe_type: wipe.wipe_type,
+            option: wipe.option.clone(),
+            width,
+            height,
+            seed: wipe.random_seed,
+        }
+    }
+}
+
+/// The active built-in mask's immutable pixels for an external renderer.
+/// Progress is deliberately not part of the key: random masks are fixed for
+/// the lifetime of one wipe. The returned Arc may outlive the active wipe
+/// while a frame texture lease is still held by the renderer.
+#[derive(Default)]
+pub struct GeneratedWipeMaskCache {
+    entry: Option<(
+        WipeMaskCacheKey,
+        Option<std::sync::Arc<crate::assets::RgbaImage>>,
+    )>,
+}
+
+impl GeneratedWipeMaskCache {
+    pub fn resolve(
+        &mut self,
+        wipe: Option<&WipeRenderPlan>,
+        width: u32,
+        height: u32,
+    ) -> Option<std::sync::Arc<crate::assets::RgbaImage>> {
+        let Some(wipe) = wipe.filter(|wipe| wipe.mask_image_id.is_none()) else {
+            self.entry = None;
+            return None;
+        };
+        let key = WipeMaskCacheKey::for_plan(wipe, width, height);
+        if let Some((cached, image)) = &self.entry
+            && cached == &key
+        {
+            return image.clone();
+        }
+        let image = generated_wipe_mask(wipe, width, height).map(std::sync::Arc::new);
+        self.entry = Some((key, image.clone()));
+        image
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct VsUniform {
