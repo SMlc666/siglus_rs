@@ -80,6 +80,8 @@ use crate::audio::bgm::{
     KoeSource, decode_bgm_to_wav_bytes, decode_ovk_entry_by_no_to_wav_bytes, resolve_koe_source,
 };
 use crate::audio::{AudioHub, TrackKind};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::audio::kira_hub::{RetiredStreams, stop_stream_immediately};
 
 fn decode_koe_no_for_project(project_dir: &Path, koe_no: i64) -> Result<Vec<u8>> {
     let resolved = resolve_koe_source(project_dir, koe_no)?;
@@ -170,6 +172,8 @@ pub(crate) fn wav_duration_ms(wav: &[u8]) -> Option<u64> {
 #[derive(Debug)]
 struct Slot {
     handle: Option<SlotHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    retired_streams: RetiredStreams<kira::sound::FromFileError>,
     /// Logical end time for non-looping playback. This remains available when
     /// audio output is disabled, so WAIT/CHECK keep script-time semantics.
     until: Option<Instant>,
@@ -198,6 +202,8 @@ impl Default for Slot {
     fn default() -> Self {
         Self {
             handle: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            retired_streams: RetiredStreams::default(),
             until: None,
             duration_ms: None,
             looping: false,
@@ -231,6 +237,12 @@ impl Slot {
     }
 
     fn clear(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(SlotHandle::Streaming(handle)) = self.handle.take() {
+            // The slot's script state can finish before Kira's sound does.
+            // Preserve its existing fade/EOF, but retain teardown authority.
+            self.retired_streams.hold(handle);
+        }
         self.handle = None;
         self.until = None;
         self.duration_ms = None;
@@ -295,6 +307,8 @@ impl Slot {
     }
 
     fn tick(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retired_streams.reap();
         let now = Instant::now();
         if self.fade_until.is_some_and(|at| now >= at) {
             self.clear();
@@ -350,6 +364,16 @@ impl Slot {
 
     fn needs_tick(&self) -> bool {
         self.resume_at.is_some() || self.fade_until.is_some()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(SlotHandle::Streaming(handle)) = self.handle.as_mut() {
+            stop_stream_immediately(handle);
+        }
+        // RetiredStreams also stops its outstanding handles on drop.
     }
 }
 
@@ -450,7 +474,7 @@ impl SfxEngine {
         s.tick();
         let fade_ms = fade_time_ms.unwrap_or(0).max(0);
         if fade_ms == 0 || !s.has_source() {
-            if let Some(mut handle) = s.handle.take() {
+            if let Some(handle) = s.handle.as_mut() {
                 handle.stop(Tween::default());
             }
             s.clear();
@@ -1579,5 +1603,186 @@ impl SeEngine {
 
     pub fn last_name(&self) -> Option<&str> {
         self.inner.last_name_slot(0)
+    }
+}
+
+#[cfg(all(test, feature = "pull-audio", not(target_arch = "wasm32")))]
+mod streaming_teardown_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration as WallDuration, Instant as WallInstant};
+
+    fn generated_source() -> Arc<[u8]> {
+        // An original fixed-amplitude test signal, mono PCM16, one second.
+        let data_len = 48_000u32 * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for _ in 0..48_000 {
+            wav.extend_from_slice(&8_192i16.to_le_bytes());
+        }
+        wav.into()
+    }
+
+    fn owner(ctx: &mut crate::runtime::CommandContext, track: TrackKind) -> &mut SfxEngine {
+        match track {
+            TrackKind::Se => &mut ctx.se.inner,
+            TrackKind::Pcm => &mut ctx.pcm.inner,
+            _ => unreachable!(),
+        }
+    }
+
+    fn start_stream(ctx: &mut crate::runtime::CommandContext, track: TrackKind) -> Arc<[u8]> {
+        let source = generated_source();
+        let data = StreamingSoundData::from_cursor(Cursor::new(Arc::clone(&source))).unwrap();
+        // Exercise the ordinary streaming player path, equivalent to a large
+        // OGG selected by the loader, but with a generated decoder owner.
+        let engine = match track {
+            TrackKind::Se => &mut ctx.se.inner,
+            TrackKind::Pcm => &mut ctx.pcm.inner,
+            _ => unreachable!(),
+        };
+        engine
+            .start_in_slot(
+                &mut ctx.audio,
+                0,
+                "generated",
+                Some(SlotSound::Streaming(data)),
+                Some(1000),
+                true,
+                0,
+                false,
+            )
+            .unwrap();
+        assert!(engine.is_playing_slot(0));
+        source
+    }
+
+    fn wait_for_mix(output: &crate::audio::pull_backend::PullAudioOutput) {
+        let mut samples = [0.0f32; 256];
+        let deadline = WallInstant::now() + WallDuration::from_millis(500);
+        while !samples.iter().any(|sample| sample.abs() > 0.01) && WallInstant::now() < deadline {
+            assert_eq!(output.pull_f32(&mut samples, 2), 128);
+            std::thread::sleep(WallDuration::from_millis(1));
+        }
+        assert!(
+            samples.iter().any(|sample| sample.abs() > 0.01),
+            "generated looping stream was not actually mixed"
+        );
+    }
+
+    fn assert_released(source: &Arc<[u8]>, track: TrackKind) {
+        // Real wall clock, not the virtual gameplay clock. The retained host
+        // output deliberately does not pull again before checking release.
+        let deadline = WallInstant::now() + WallDuration::from_millis(500);
+        while Arc::strong_count(source) > 1 && WallInstant::now() < deadline {
+            std::thread::sleep(WallDuration::from_millis(5));
+        }
+        assert_eq!(
+            Arc::strong_count(source),
+            1,
+            "old {track:?} streaming decoder retained source after shutdown"
+        );
+    }
+
+    fn exercise(track: TrackKind, restart: bool, transition: Option<i64>) {
+        let mut ctx = crate::runtime::CommandContext::new(PathBuf::new());
+        let source = start_stream(&mut ctx, track);
+        let output = ctx.audio.pull_output();
+        wait_for_mix(&output);
+        assert!(
+            Arc::strong_count(&source) > 1,
+            "decoder did not own generated source"
+        );
+
+        if let Some(fade_ms) = transition {
+            owner(&mut ctx, track).stop_slot(0, Some(fade_ms)).unwrap();
+            assert!(!owner(&mut ctx, track).is_playing_slot(0));
+        }
+        if restart {
+            ctx.reset_for_scene_restart();
+        } else {
+            drop(ctx);
+        }
+        assert_released(&source, track);
+        let mut samples = [0.0f32; 256];
+        assert_eq!(output.pull_f32(&mut samples, 2), 128);
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn se_stream_teardown_preserves_fade_and_held_output_replacement() {
+        use kira::tween::Tween;
+        let mut ctx = crate::runtime::CommandContext::new(PathBuf::new());
+        let source = start_stream(&mut ctx, TrackKind::Se);
+        let output = ctx.audio.pull_output();
+        wait_for_mix(&output);
+        ctx.se.stop_slot(0, Some(0)).unwrap();
+        assert!(!ctx.se.is_playing_any());
+
+        // The ordinary zero-script-fade stop retains Kira's ten-ms taper.
+        // A retired decoder owner must not cut the still-playing onset or
+        // extend its audible tail.
+        let fade_frames = (Tween::default().duration.as_secs_f64() * 48_000.0) as usize;
+        assert_eq!(fade_frames, 480);
+        let mut samples = [0.0f32; 2048];
+        assert_eq!(output.pull_f32(&mut samples, 2), 1024);
+        assert!(samples[..64].iter().any(|sample| sample.abs() > 0.01));
+        assert!(
+            samples[2 * (fade_frames + 2)..]
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
+        assert_released(&source, TrackKind::Se);
+
+        ctx.reset_for_scene_restart();
+        assert_eq!(output.pull_f32(&mut samples, 2), 1024);
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+        let replacement = start_stream(&mut ctx, TrackKind::Se);
+        wait_for_mix(&output);
+        drop(ctx);
+        assert_released(&replacement, TrackKind::Se);
+        assert_eq!(output.pull_f32(&mut samples, 2), 1024);
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn se_stream_teardown_drop() {
+        exercise(TrackKind::Se, false, None);
+    }
+
+    #[test]
+    fn se_stream_teardown_restart() {
+        exercise(TrackKind::Se, true, None);
+    }
+
+    #[test]
+    fn pcm_stream_teardown_drop() {
+        exercise(TrackKind::Pcm, false, None);
+    }
+
+    #[test]
+    fn pcm_stream_teardown_restart() {
+        exercise(TrackKind::Pcm, true, None);
+    }
+
+    #[test]
+    fn se_stream_teardown_stopped_then_restart() {
+        exercise(TrackKind::Se, true, Some(0));
+    }
+
+    #[test]
+    fn pcm_stream_teardown_fading_then_drop() {
+        exercise(TrackKind::Pcm, false, Some(250));
     }
 }

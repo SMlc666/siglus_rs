@@ -25,6 +25,8 @@ use kira::sound::streaming::{
 
 use crate::assets::RgbaImage;
 use crate::audio::{AudioHub, TrackKind};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::audio::kira_hub::{RetiredStreams, stop_stream_immediately};
 
 const MPEG2_HEADER_PROBE_BYTES: usize = 256 * 1024;
 const MPEG2_STREAM_CHUNK_BYTES: usize = 256 * 1024;
@@ -385,11 +387,26 @@ pub struct MovieManager {
     wmv_streams: HashMap<PathBuf, WmvStreamState>,
     omv_streams: HashMap<PathBuf, OmvStreamState>,
     playbacks: HashMap<u64, MoviePlayback>,
+    #[cfg(not(target_arch = "wasm32"))]
+    retired_streams: RetiredStreams<anyhow::Error>,
     next_playback_id: u64,
     /// Resolved movie paths keyed by (append_dir, file_name). The per-frame
     /// movie poll re-resolves the path on every frame, and on Android this
     /// translates into slow FUSE directory scans.
     path_cache: HashMap<(String, String), PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for MovieManager {
+    fn drop(&mut self) {
+        for playback in self.playbacks.values_mut() {
+            if let MoviePlaybackHandle::Streaming(handle) = &mut playback.handle {
+                stop_stream_immediately(handle);
+            }
+        }
+        // RetiredStreams stops any previous movie whose ordinary fade has
+        // not yet completed.
+    }
 }
 
 impl std::fmt::Debug for MovieManager {
@@ -561,6 +578,8 @@ impl MovieManager {
             wmv_streams: HashMap::new(),
             omv_streams: HashMap::new(),
             playbacks: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            retired_streams: RetiredStreams::default(),
             next_playback_id: 1,
             path_cache: HashMap::new(),
         }
@@ -1448,6 +1467,8 @@ impl MovieManager {
     ) -> Result<u64> {
         #[cfg(target_os = "horizon")]
         crate::switch_host::report_switch_marker(b"siglus_switch: movie audio start begin\n\0");
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retired_streams.reap();
         let local_offset_ms = offset_ms.saturating_sub(track.start_ms);
 
         // Kira 0.9 intentionally does not expose `sound::streaming` on wasm32.
@@ -1541,6 +1562,10 @@ impl MovieManager {
     pub fn stop_audio(&mut self, id: u64) {
         if let Some(mut p) = self.playbacks.remove(&id) {
             p.stop();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let MoviePlaybackHandle::Streaming(handle) = p.handle {
+                self.retired_streams.hold(handle);
+            }
         }
     }
 
@@ -1551,9 +1576,7 @@ impl MovieManager {
         };
         if let Some(err) = stream_error {
             eprintln!("[SG_MOV] streaming audio decoder error: {err:#}");
-            if let Some(mut p) = self.playbacks.remove(&id) {
-                p.stop();
-            }
+            self.stop_audio(id);
             return None;
         }
         Some(position_ms)
@@ -1571,9 +1594,7 @@ impl MovieManager {
             // audio clock and let video continue on its own timer.  In particular,
             // never turn a WMA decode error into MOV.PLAY/PLAY_WAIT completion.
             eprintln!("[SG_MOV] streaming audio decoder error: {err:#}");
-            if let Some(mut p) = self.playbacks.remove(&id) {
-                p.stop();
-            }
+            self.stop_audio(id);
             return false;
         }
         if finished {
@@ -6363,5 +6384,143 @@ mod wmv_movie_adapter_tests {
         };
         let rgba = wmv_yuv_frame_to_rgba(&yuv);
         assert_eq!(rgba.rgba, [0, 0, 0, 255].repeat(4));
+    }
+}
+
+#[cfg(all(test, feature = "pull-audio", not(target_arch = "wasm32")))]
+mod streaming_teardown_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration as WallDuration, Instant as WallInstant};
+
+    struct GeneratedMovie(PathBuf);
+
+    impl GeneratedMovie {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "siglus-generated-mpeg-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let mut stream = vec![0, 0, 1, 0xBA, 0x21, 0, 1, 0, 1, 0x80, 0x1B, 0x91];
+            // MPEG-1 Layer II, 48 kHz, stereo, 128 kbps, no bit allocation:
+            // each 384-byte frame decodes to 1152 frames of digital silence.
+            let mut frame = [0u8; 384];
+            frame[..4].copy_from_slice(&[0xFF, 0xFD, 0x84, 0x00]);
+            for i in 0..256u64 {
+                let pts = i * 2160; // 1152 samples in a 90 kHz timestamp clock.
+                let timestamp = [
+                    (0x21 | ((pts >> 29) & 0x0E)) as u8,
+                    ((pts >> 22) & 0xFF) as u8,
+                    (1 | ((pts >> 14) & 0xFE)) as u8,
+                    ((pts >> 7) & 0xFF) as u8,
+                    (1 | ((pts << 1) & 0xFE)) as u8,
+                ];
+                stream.extend_from_slice(&[0, 0, 1, 0xC0]);
+                stream.extend_from_slice(&392u16.to_be_bytes()); // PES: 8 header +384.
+                stream.extend_from_slice(&[0x80, 0x80, 5]);
+                stream.extend_from_slice(&timestamp);
+                stream.extend_from_slice(&frame);
+            }
+            stream.extend_from_slice(&[0, 0, 1, 0xB9]);
+            // Validate real upstream decode before attributing lifetime to MOV.
+            let mut pipeline = na_mpeg2_decoder::MpegAudioPipeline::new();
+            let mut frames = 0usize;
+            pipeline
+                .push_with(&stream, None, |chunk| {
+                    assert_eq!(chunk.channels, 2);
+                    assert_eq!(chunk.sample_rate, 48_000);
+                    assert!(chunk.samples.iter().all(|sample| *sample == 0.0));
+                    frames += chunk.samples.len() / 2;
+                })
+                .unwrap();
+            assert_eq!(frames, 256 * 1152, "generated stream must fully decode");
+            std::fs::write(dir.join("generated.mpg"), stream).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for GeneratedMovie {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn exercise(restart: bool, explicit_stop: bool) {
+        let file = GeneratedMovie::new();
+        let track =
+            decode_mpeg2_audio_for_path(&file.0.join("generated.mpg"), &AtomicBool::new(false))
+                .unwrap()
+                .expect("generated valid MPEG track");
+        let stream = track
+            .mpeg_stream
+            .as_ref()
+            .expect("ordinary native streaming path");
+        assert_eq!(track.sample_rate, 48_000);
+        assert!(stream.num_frames >= 200 * 1152);
+        let source = Arc::clone(&stream.path);
+        let mut ctx = crate::runtime::CommandContext::new(file.0.clone());
+        let id = ctx
+            .movie
+            .start_audio(&mut ctx.audio, &track, 0, true)
+            .unwrap();
+        drop(track);
+        let output = ctx.audio.pull_output();
+        let mut samples = [0.0f32; 2048];
+        let deadline = WallInstant::now() + WallDuration::from_millis(500);
+        while ctx.movie.audio_playback_position_ms(id) == Some(0) && WallInstant::now() < deadline {
+            assert_eq!(output.pull_f32(&mut samples, 2), 1024);
+            std::thread::sleep(WallDuration::from_millis(1));
+        }
+        assert!(
+            ctx.movie
+                .audio_playback_position_ms(id)
+                .is_some_and(|ms| ms > 0),
+            "generated native movie decoder did not actually play"
+        );
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+        assert!(
+            Arc::strong_count(&source) > 1,
+            "decoder did not own source path"
+        );
+
+        if explicit_stop {
+            ctx.movie.stop_audio(id);
+            assert_eq!(ctx.movie.audio_playback_position_ms(id), None);
+        }
+        if restart {
+            ctx.reset_for_scene_restart();
+        } else {
+            drop(ctx);
+        }
+
+        let deadline = WallInstant::now() + WallDuration::from_millis(500);
+        while Arc::strong_count(&source) > 1 && WallInstant::now() < deadline {
+            std::thread::sleep(WallDuration::from_millis(5));
+        }
+        assert_eq!(
+            Arc::strong_count(&source),
+            1,
+            "old MOV streaming decoder retained source path after shutdown"
+        );
+        assert_eq!(output.pull_f32(&mut samples, 2), 1024);
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn movie_stream_teardown_drop() {
+        exercise(false, false);
+    }
+
+    #[test]
+    fn movie_stream_teardown_restart() {
+        exercise(true, false);
+    }
+
+    #[test]
+    fn movie_stream_teardown_stopped_then_restart() {
+        exercise(true, true);
     }
 }

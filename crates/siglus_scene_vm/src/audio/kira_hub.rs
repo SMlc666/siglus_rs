@@ -38,6 +38,57 @@ pub enum TrackKind {
     Mov,
 }
 
+// A streaming handle must stay owned after an ordinary stop until the mixer
+// actually reaches Stopped. Reaping is part of existing producer calls, not
+// a new clock or audio callback. On producer teardown, unfinished fades are
+// stopped immediately so the pull backend can drain their commands.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct RetiredStreams<E: Send + 'static> {
+    handles: Vec<StreamingSoundHandle<E>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<E: Send + 'static> Default for RetiredStreams<E> {
+    fn default() -> Self {
+        Self { handles: Vec::new() }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<E: Send + 'static> RetiredStreams<E> {
+    pub(crate) fn hold(&mut self, handle: StreamingSoundHandle<E>) {
+        self.reap();
+        if handle.state() != kira::sound::PlaybackState::Stopped {
+            self.handles.push(handle);
+        }
+    }
+
+    pub(crate) fn reap(&mut self) {
+        self.handles
+            .retain(|handle| handle.state() != kira::sound::PlaybackState::Stopped);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stop_stream_immediately<E: Send + 'static>(
+    handle: &mut StreamingSoundHandle<E>,
+) {
+    handle.stop(Tween {
+        duration: std::time::Duration::ZERO,
+        ..Tween::default()
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<E: Send + 'static> Drop for RetiredStreams<E> {
+    fn drop(&mut self) {
+        for handle in &mut self.handles {
+            stop_stream_immediately(handle);
+        }
+    }
+}
+
 /// Shared Kira backend.
 ///
 /// Kira 0.9 uses `AudioManager::play` plus `StaticSoundData::output_destination(&track)`.
