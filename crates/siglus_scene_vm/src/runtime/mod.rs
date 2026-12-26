@@ -22,7 +22,7 @@ pub mod game_display_info;
 pub mod game_title;
 pub mod gan;
 mod selbtn_observation;
-pub use decide_observation::{DecideAction, DecideWait, DecidedWait};
+pub use decide_observation::{DecideAction, DecideScope, DecideWait, DecidedWait};
 pub use selbtn_observation::{PointerReceipt, SelbtnChoice, SelbtnWait, SelectedChoice};
 pub mod globals;
 pub mod int_event;
@@ -4078,10 +4078,7 @@ impl CommandContext {
                         if self.notify_movie_wait_down_up(1) {
                             return None;
                         }
-                        if !self.advance_message_wait(true) {
-                            // TNM_PROC_TYPE_KEY_WAIT consumes DECIDE down-up.
-                            return self.notify_decide_release(expected);
-                        }
+                        return self.dispatch_observed_decide_release(expected);
                     }
                 }
                 input::VmKey::Escape if self.input.vk_down_up_stock(vk) => {
@@ -4517,8 +4514,10 @@ impl CommandContext {
         {
             return None;
         }
-        if left_down_up && !self.advance_message_wait(true) {
-            return self.notify_decide_release(expected).map(PointerReceipt::Decide);
+        if left_down_up {
+            return self
+                .dispatch_observed_decide_release(expected)
+                .map(PointerReceipt::Decide);
         }
         None
     }
@@ -4796,6 +4795,7 @@ impl CommandContext {
         if self.wait.message_reveal_waiting() && self.ui.message_wait_text_fully_revealed() {
             let promoted_to_key_wait = self.wait.finish_message_reveal();
             if promoted_to_key_wait {
+                self.stamp_observed_message_key_wait();
                 // tnm_message_key_wait_proc clears the local trigger every pass.
                 self.globals.script.skip_trigger = false;
             } else {

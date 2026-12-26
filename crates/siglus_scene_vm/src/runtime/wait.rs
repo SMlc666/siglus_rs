@@ -938,6 +938,7 @@ pub struct VmWait {
     /// active until MESSAGE_WAIT has popped.
     message_key_after_reveal: bool,
     message_key_wait: bool,
+    message_key_wait_generation: u64,
     /// If set, a key press cancels the current time wait (TIMEWAIT_KEY behavior).
     skip_time_on_key: bool,
 
@@ -1596,6 +1597,7 @@ impl VmWait {
         self.message_reveal = true;
         self.message_key_after_reveal = true;
         self.message_key_wait = false;
+        self.message_key_wait_generation = 0;
     }
 
     pub fn message_reveal_waiting(&self) -> bool {
@@ -1609,6 +1611,7 @@ impl VmWait {
         if self.message_key_after_reveal {
             self.message_key_after_reveal = false;
             self.message_key_wait = true;
+            self.message_key_wait_generation = 0;
             self.waiting_for_key = true;
             true
         } else {
@@ -1620,8 +1623,30 @@ impl VmWait {
         self.message_key_wait
     }
 
+    pub(super) fn stamp_message_key_wait(&mut self, generation: u64) {
+        self.message_key_wait_generation = generation;
+    }
+
+    /// Only the promoted MESSAGE_KEY_WAIT, never the reveal procedure or
+    /// another timed, selection or generic KEY_WAIT blocker.
+    pub(super) fn exclusive_message_decide_generation(&self) -> Option<u64> {
+        (self.message_key_wait
+            && self.message_key_wait_generation != 0
+            && self.waiting_for_key
+            && !self.message_key_after_reveal
+            && !self.generic_key_wait
+            && !self.selbtn
+            && self.mwnd_selection.is_none()
+            && self.group_selection.is_none()
+            && self.pending_value.is_none()
+            && !self.system_modal
+            && !self.needs_continuous_frame())
+        .then_some(self.message_key_wait_generation)
+    }
+
     pub fn finish_message_key_wait(&mut self) {
         self.message_key_wait = false;
+        self.message_key_wait_generation = 0;
         self.waiting_for_key = false;
     }
 
@@ -2117,6 +2142,7 @@ impl VmWait {
         self.message_reveal = false;
         self.message_key_after_reveal = false;
         self.message_key_wait = false;
+        self.message_key_wait_generation = 0;
         self.skip_time_on_key = false;
         self.audio = None;
         self.audio_key_skip = false;
