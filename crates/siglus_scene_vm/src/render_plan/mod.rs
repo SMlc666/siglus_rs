@@ -910,9 +910,9 @@ pub(crate) struct WipeUniform {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(crate) struct PageWipeVertex {
-    pub(crate) clip_position: [f32; 4],
-    pub(crate) uv: [f32; 2],
+pub struct PageWipeVertex {
+    pub clip_position: [f32; 4],
+    pub uv: [f32; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2793,9 +2793,9 @@ pub(crate) fn dst_scissor_rect_to_viewport(
 }
 
 #[derive(Debug)]
-pub(crate) struct PageWipeDraw {
-    pub(crate) use_current: bool,
-    pub(crate) vertices: Vec<PageWipeVertex>,
+pub struct PageWipeDraw {
+    pub use_current: bool,
+    pub vertices: Vec<PageWipeVertex>,
 }
 
 pub(crate) fn wipe_option(options: &[i32], index: usize, default: i32) -> i32 {
@@ -2953,7 +2953,8 @@ pub(crate) fn build_page_301_draws_for_stage(
     out
 }
 
-pub(crate) fn build_page_wipe_draws(
+/// The same ordered perspective geometry used by the native GPU page compositor.
+pub fn build_page_wipe_draws(
     wipe: &WipeRenderPlan,
     width: f32,
     height: f32,
