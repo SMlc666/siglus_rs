@@ -1118,13 +1118,7 @@ impl Renderer {
     /// `ensure_generated_wipe_mask`: the mask a mask wipe without an image
     /// uses, generated at the logical size once per wipe.
     fn generated_wipe_mask(&mut self, wipe: &WipeRenderPlan) -> Option<Bound> {
-        let key = WipeMaskCacheKey {
-            wipe_type: wipe.wipe_type,
-            option: wipe.option.clone(),
-            width: self.logical_w,
-            height: self.logical_h,
-            seed: wipe.random_seed,
-        };
+        let key = WipeMaskCacheKey::for_plan(wipe, self.logical_w, self.logical_h);
         if let Some((cached, texture)) = &self.wipe_mask
             && cached == &key
         {

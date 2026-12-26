@@ -765,13 +765,7 @@ impl Renderer {
 
     /// `ensure_generated_wipe_mask`.
     fn generated_wipe_mask(&mut self, wipe: &WipeRenderPlan) -> i32 {
-        let key = WipeMaskCacheKey {
-            wipe_type: wipe.wipe_type,
-            option: wipe.option.clone(),
-            width: self.logical_w,
-            height: self.logical_h,
-            seed: wipe.random_seed,
-        };
+        let key = WipeMaskCacheKey::for_plan(wipe, self.logical_w, self.logical_h);
         if let Some((cached, texture)) = &self.wipe_mask
             && cached == &key
         {

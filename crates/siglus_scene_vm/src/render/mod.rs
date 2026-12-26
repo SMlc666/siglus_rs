@@ -1642,13 +1642,7 @@ impl Renderer {
     fn ensure_generated_wipe_mask(&mut self, wipe: &WipeRenderPlan) -> Result<()> {
         let width = self.logical_width.max(1.0).round() as u32;
         let height = self.logical_height.max(1.0).round() as u32;
-        let key = WipeMaskCacheKey {
-            wipe_type: wipe.wipe_type,
-            option: wipe.option.clone(),
-            width,
-            height,
-            seed: wipe.random_seed,
-        };
+        let key = WipeMaskCacheKey::for_plan(wipe, width, height);
         if self
             .wipe_mask_cache
             .as_ref()
