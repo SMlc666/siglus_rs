@@ -423,16 +423,14 @@ pub struct CommandContext {
     /// 1x1 white sprite used for screen-space overlays (filters, etc.).
     pub solid_white: ImageHandle,
 
-    // Keep BGM before AudioHub so streaming handles stop while the mixer still
-    // exists; Rust drops struct fields in declaration order.
+    // All audio producers must drop before AudioHub so their streaming
+    // stop commands still reach the old mixer (Rust declaration order).
     pub bgm: BgmEngine,
-    pub audio: AudioHub,
-
     pub koe: KoeEngine,
     pub pcm: PcmEngine,
     pub se: SeEngine,
-
     pub movie: MovieManager,
+    pub audio: AudioHub,
     #[cfg(target_os = "windows")]
     pub(crate) achievement_icon: achievement::Icon,
     #[cfg(target_os = "windows")]
@@ -2484,14 +2482,14 @@ impl CommandContext {
         let append_dir = self.globals.append_dir.clone();
         let append_name = self.globals.append_name.clone();
 
-        // Drop the old streaming BGM engine before replacing its AudioHub so
-        // decoder stop commands are delivered to the old mixer.
+        // Retire every old audio producer before replacing the mixer so
+        // streaming decoder stop commands are delivered to that same mixer.
         self.bgm = BgmEngine::new(self.project_dir.clone());
-        self.audio.reset();
         self.koe = KoeEngine::new(self.project_dir.clone());
         self.pcm = PcmEngine::new(self.project_dir.clone());
         self.se = SeEngine::new(self.project_dir.clone());
         self.movie = MovieManager::new(self.project_dir.clone());
+        self.audio.reset();
         self.images = ImageManager::new(self.project_dir.clone());
         self.mouse_cursor_cache.clear();
         #[cfg(target_os = "horizon")]
