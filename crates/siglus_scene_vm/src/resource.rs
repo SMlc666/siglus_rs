@@ -14,9 +14,9 @@
 
 use anyhow::{Result, bail};
 use std::collections::HashMap;
-#[cfg(any(feature="nfs", feature="smb"))]
+#[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
 pub(crate) use game_network::fs;
-#[cfg(not(any(feature="nfs", feature="smb")))]
+#[cfg(not(any(feature="nfs", feature="smb", feature = "host-storage")))]
 pub(crate) use std::fs;
 #[cfg(target_os = "horizon")]
 use std::io::Read;
@@ -567,7 +567,7 @@ pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Optio
     if game_fs::scoped_provider_active() {
         return Ok(game_fs::resolve_scoped_case_insensitive(path)?);
     }
-    #[cfg(any(feature="nfs", feature="smb"))]
+    #[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
     if fs::is_remote(path) {
         return match fs::metadata(path) {
             Ok(metadata) => Ok((true).then(||path.to_owned())),
@@ -693,7 +693,7 @@ pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Optio
     if game_fs::scoped_provider_active() {
         return Ok(game_fs::resolve_scoped_case_insensitive_file(path)?);
     }
-    #[cfg(any(feature="nfs", feature="smb"))]
+    #[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
     if fs::is_remote(path) {
         return match fs::metadata(path) {
             Ok(metadata) => Ok((metadata.is_file()).then(||path.to_owned())),

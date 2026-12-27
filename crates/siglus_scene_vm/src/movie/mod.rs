@@ -1,8 +1,8 @@
 use crate::platform_time::Duration;
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(any(feature="nfs", feature="smb"))]
+#[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
 use game_network::fs;
-#[cfg(not(any(feature="nfs", feature="smb")))]
+#[cfg(not(any(feature="nfs", feature="smb", feature = "host-storage")))]
 use std::fs;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -5509,7 +5509,6 @@ fn bilinear_omv_sample(
     ((top * (ONE - fy) + bottom * fy + (1 << 31)) >> 32) as u8
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn convert_omv_planes_to_size(
     planes: &impl OmvPlanes,

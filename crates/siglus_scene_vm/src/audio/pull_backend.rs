@@ -89,8 +89,38 @@ impl Drop for PullAudioBackend {
     }
 }
 
+// Every host output advances the same owner mixer. The ABI can clamp or
+// downmix its interleaved presentation without changing native stereo PCM.
+fn pull_renderer_frames(
+    renderer_slot: &Mutex<Option<Renderer>>,
+    frames: usize,
+    mut output: impl FnMut(usize, f32, f32),
+) -> bool {
+    let Ok(mut slot) = renderer_slot.lock() else {
+        return false;
+    };
+    let Some(renderer) = slot.as_mut() else {
+        return false;
+    };
+    renderer.on_start_processing();
+    for i in 0..frames {
+        let frame = renderer.process();
+        output(i, frame.left, frame.right);
+    }
+    true
+}
+
+pub(crate) fn pull_renderer_stereo(
+    renderer_slot: &Mutex<Option<Renderer>>,
+    output: &mut [[f32; 2]],
+) -> bool {
+    pull_renderer_frames(renderer_slot, output.len(), |i, left, right| {
+        output[i] = [left, right];
+    })
+}
+
 /// Pull interleaved IEEE-754 float32 PCM frames from a `PullAudioBackend` renderer slot.
-/// Returns the number of frames rendered.
+/// Returns the number of frames rendered, or silent frames if detached.
 pub fn pull_renderer_f32(
     renderer_slot: &Mutex<Option<Renderer>>,
     out_interleaved: &mut [f32],
@@ -102,26 +132,17 @@ pub fn pull_renderer_f32(
         return 0;
     }
     out_interleaved.fill(0.0);
-    let Ok(mut slot) = renderer_slot.lock() else {
-        return frames;
-    };
-    let Some(renderer) = slot.as_mut() else {
-        return frames;
-    };
-    renderer.on_start_processing();
-    for frame_idx in 0..frames {
-        let frame = renderer.process();
+    pull_renderer_frames(renderer_slot, frames, |frame_idx, left, right| {
         let base = frame_idx * ch;
         if ch == 1 {
-            out_interleaved[base] = (0.5 * (frame.left + frame.right)).clamp(-1.0, 1.0);
+            out_interleaved[base] = (0.5 * (left + right)).clamp(-1.0, 1.0);
         } else {
-            out_interleaved[base] = frame.left.clamp(-1.0, 1.0);
-            out_interleaved[base + 1] = frame.right.clamp(-1.0, 1.0);
+            out_interleaved[base] = left.clamp(-1.0, 1.0);
+            out_interleaved[base + 1] = right.clamp(-1.0, 1.0);
         }
-    }
+    });
     frames
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -131,13 +152,15 @@ mod tests {
     #[test]
     fn failing_second_owner_does_not_clear_live_renderer() {
         let slot = Arc::new(Mutex::new(None));
-        let make = || AudioManager::<PullAudioBackend>::new(AudioManagerSettings {
-            backend_settings: PullBackendSettings {
-                sample_rate: 48_000,
-                renderer_slot: Arc::clone(&slot),
-            },
-            ..Default::default()
-        });
+        let make = || {
+            AudioManager::<PullAudioBackend>::new(AudioManagerSettings {
+                backend_settings: PullBackendSettings {
+                    sample_rate: 48_000,
+                    renderer_slot: Arc::clone(&slot),
+                },
+                ..Default::default()
+            })
+        };
         let first = make().unwrap();
         assert!(slot.lock().unwrap().is_some());
         assert!(make().is_err());

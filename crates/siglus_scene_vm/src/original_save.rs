@@ -1022,7 +1022,7 @@ pub fn save_dir(project_dir: &Path) -> PathBuf {
     if let Some(dir) = HOST_SAVE_DIR.with(|slot| slot.borrow().clone()) {
         return dir;
     }
-    #[cfg(any(feature="nfs",feature="smb"))]
+    #[cfg(any(feature="nfs",feature="smb", feature = "host-storage"))]
     if let Ok(Some(user))=game_network::fs::user_root(project_dir) {return user;}
     #[cfg(target_os = "horizon")]
     {
