@@ -1,33 +1,67 @@
 use std::fmt;
-
-#[cfg(feature = "pull-audio")]
 use std::sync::{Arc, Mutex};
 
-#[cfg(feature = "pull-audio")]
-use super::pull_backend::{PullAudioBackend as PlatformBackend, PullAudioOutput, PullBackendSettings};
-#[cfg(all(
-    not(feature = "pull-audio"),
-    any(target_os = "horizon", target_os = "vita")
-))]
-use super::switch_backend::SwitchBackend as PlatformBackend;
+use super::pull_backend::{PullAudioBackend, PullAudioOutput, PullBackendSettings};
+#[cfg(any(target_os = "horizon", target_os = "vita"))]
+use super::switch_backend::SwitchBackend as DeviceBackend;
 use anyhow::{Context, Result, anyhow};
 use kira::Volume;
-#[cfg(all(
-    not(feature = "pull-audio"),
-    not(test),
-    not(any(target_os = "horizon", target_os = "vita"))
-))]
-use kira::manager::backend::DefaultBackend as PlatformBackend;
-#[cfg(feature = "pull-audio")]
-use kira::manager::backend::Renderer;
-#[cfg(all(test, not(feature = "pull-audio"), not(any(target_os = "horizon", target_os = "vita"))))]
-use kira::manager::backend::mock::MockBackend as PlatformBackend;
+#[cfg(all(not(test), not(any(target_os = "horizon", target_os = "vita"))))]
+use kira::manager::backend::DefaultBackend as DeviceBackend;
+#[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
+use kira::manager::backend::mock::MockBackend as DeviceBackend;
+use kira::manager::backend::{Backend, Renderer};
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
 use kira::track::{TrackBuilder, TrackHandle};
 use kira::tween::Tween;
+
+// Use the same owned PCM mixer for upstream embedded sessions and direct
+// VM hosts. There is no second mock host mixer or OS-device dependency.
+enum PlatformBackend {
+    Device(Box<DeviceBackend>, u32),
+    Pcm(PullAudioBackend, u32),
+}
+
+#[derive(Default)]
+enum PlatformSettings {
+    #[default]
+    Device,
+    Pcm(PullBackendSettings),
+}
+
+impl Backend for PlatformBackend {
+    type Settings = PlatformSettings;
+    type Error = String;
+
+    fn setup(settings: Self::Settings) -> Result<(Self, u32), Self::Error> {
+        match settings {
+            PlatformSettings::Device => DeviceBackend::setup(Default::default())
+                .map(|(b, rate)| (Self::Device(Box::new(b), rate), rate))
+                .map_err(|err| format!("{err:?}")),
+            PlatformSettings::Pcm(settings) => PullAudioBackend::setup(settings)
+                .map(|(b, rate)| (Self::Pcm(b, rate), rate))
+                .map_err(|err| format!("{err:?}")),
+        }
+    }
+
+    fn start(&mut self, renderer: Renderer) -> Result<(), Self::Error> {
+        match self {
+            Self::Device(backend, _) => backend.start(renderer).map_err(|err| format!("{err:?}")),
+            Self::Pcm(backend, _) => backend.start(renderer).map_err(|err| format!("{err:?}")),
+        }
+    }
+}
+
+impl PlatformBackend {
+    fn sample_rate(&self) -> u32 {
+        match self {
+            Self::Device(_, rate) | Self::Pcm(_, rate) => *rate,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -51,7 +85,9 @@ pub(crate) struct RetiredStreams<E: Send + 'static> {
 #[cfg(not(target_arch = "wasm32"))]
 impl<E: Send + 'static> Default for RetiredStreams<E> {
     fn default() -> Self {
-        Self { handles: Vec::new() }
+        Self {
+            handles: Vec::new(),
+        }
     }
 }
 
@@ -71,9 +107,7 @@ impl<E: Send + 'static> RetiredStreams<E> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn stop_stream_immediately<E: Send + 'static>(
-    handle: &mut StreamingSoundHandle<E>,
-) {
+pub(crate) fn stop_stream_immediately<E: Send + 'static>(handle: &mut StreamingSoundHandle<E>) {
     handle.stop(Tween {
         duration: std::time::Duration::ZERO,
         ..Tween::default()
@@ -95,9 +129,8 @@ impl<E: Send + 'static> Drop for RetiredStreams<E> {
 /// We keep one sub-track per Siglus category (BGM/SE/PCM).
 pub struct AudioHub {
     manager: Option<AudioManager<PlatformBackend>>,
-    #[cfg(feature = "pull-audio")]
+    host_output: bool,
     renderer_slot: Arc<Mutex<Option<Renderer>>>,
-    #[cfg(feature = "pull-audio")]
     sample_rate: u32,
     bgm: Option<TrackHandle>,
     se: Option<TrackHandle>,
@@ -116,15 +149,12 @@ pub struct AudioHub {
     mov_master: u8,
 }
 
-// The mock has no device callback. Drain queued stop commands before dropping
-// the manager so the decoder thread releases its stream, just as on a device.
-#[cfg(all(test, not(feature = "pull-audio"), not(any(target_os = "horizon", target_os = "vita"))))]
+// The test device mock has no callback. Drain queued stop commands before
+// dropping it. PullAudioBackend already detaches/drains its own stream owner.
+#[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
 impl Drop for AudioHub {
     fn drop(&mut self) {
-        if let Some(manager) = self.manager.as_mut() {
-            manager.backend_mut().on_start_processing();
-            let _ = manager.backend_mut().process();
-        }
+        self.drain_test_device();
     }
 }
 
@@ -144,46 +174,52 @@ impl Default for AudioHub {
 
 impl AudioHub {
     pub fn new() -> Self {
-        Self::new_with_sample_rate(48_000)
+        Self::with_output(cfg!(all(
+            feature = "pull-audio",
+            not(feature = "device-audio")
+        )))
     }
 
     pub fn new_with_sample_rate(sample_rate: u32) -> Self {
-        #[cfg(feature = "pull-audio")]
-        return Self::with_backend(sample_rate, Arc::new(Mutex::new(None)));
-        #[cfg(not(feature = "pull-audio"))]
-        Self::with_backend(sample_rate)
+        Self::with_backend(
+            sample_rate,
+            cfg!(feature = "pull-audio"),
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    pub(crate) fn with_output(host_output: bool) -> Self {
+        Self::with_backend(48_000, host_output, Arc::new(Mutex::new(None)))
     }
 
     fn with_backend(
         sample_rate: u32,
-        #[cfg(feature = "pull-audio")] renderer_slot: Arc<Mutex<Option<Renderer>>>,
+        host_output: bool,
+        renderer_slot: Arc<Mutex<Option<Renderer>>>,
     ) -> Self {
-        #[cfg(feature = "pull-audio")]
         let effective_rate = sample_rate.max(8_000);
-        #[cfg(not(feature = "pull-audio"))]
-        let _ = sample_rate;
-
-        #[cfg(feature = "pull-audio")]
-        let manager = {
-            let settings = AudioManagerSettings {
-                backend_settings: PullBackendSettings {
-                    sample_rate: effective_rate,
-                    renderer_slot: Arc::clone(&renderer_slot),
-                },
-                ..AudioManagerSettings::default()
-            };
-            AudioManager::<PlatformBackend>::new(settings).map_err(|e| anyhow!("{e}"))
+        let backend_settings = if host_output {
+            PlatformSettings::Pcm(PullBackendSettings {
+                sample_rate: effective_rate,
+                renderer_slot: Arc::clone(&renderer_slot),
+            })
+        } else {
+            PlatformSettings::Device
         };
-
-        #[cfg(not(feature = "pull-audio"))]
-        // Non-pull virtual-clock replays must not use a live device. The
-        // asset-free runtime unit tests use the upstream mock backend.
-        let manager = if cfg!(feature = "virtual-clock")
-            && !cfg!(all(test, not(any(target_os = "horizon", target_os = "vita")))) {
+        // Unscoped virtual-clock replays must not drive a real device.
+        let manager = if !host_output
+            && cfg!(feature = "virtual-clock")
+            && !cfg!(all(
+                test,
+                not(any(target_os = "horizon", target_os = "vita"))
+            )) {
             Err(anyhow!("virtual clock: audio off"))
         } else {
-            AudioManager::<PlatformBackend>::new(AudioManagerSettings::default())
-                .map_err(|e| anyhow!("{e:?}"))
+            AudioManager::<PlatformBackend>::new(AudioManagerSettings {
+                backend_settings,
+                ..AudioManagerSettings::default()
+            })
+            .map_err(|err| anyhow!("{err:?}"))
         };
 
         match manager {
@@ -193,12 +229,12 @@ impl AudioHub {
                 let pcm = manager.add_sub_track(TrackBuilder::default()).ok();
                 let koe = manager.add_sub_track(TrackBuilder::default()).ok();
                 let mov = manager.add_sub_track(TrackBuilder::default()).ok();
+                let sample_rate = manager.backend_mut().sample_rate();
                 Self {
                     manager: Some(manager),
-                    #[cfg(feature = "pull-audio")]
+                    host_output,
                     renderer_slot,
-                    #[cfg(feature = "pull-audio")]
-                    sample_rate: effective_rate,
+                    sample_rate,
                     bgm,
                     se,
                     pcm,
@@ -220,9 +256,8 @@ impl AudioHub {
                 eprintln!("kira init failed, audio disabled: {:#}", e);
                 Self {
                     manager: None,
-                    #[cfg(feature = "pull-audio")]
+                    host_output,
                     renderer_slot,
-                    #[cfg(feature = "pull-audio")]
                     sample_rate: effective_rate,
                     bgm: None,
                     se: None,
@@ -244,34 +279,52 @@ impl AudioHub {
         }
     }
 
-    /// Rebuild all mixer tracks on scene restart, retaining the host's output
-    /// endpoint and sample rate. No callback ever needs a borrow of the VM.
+    /// Rebuild all tracks retaining the selected backend and owner's output.
+    /// Stop commands reach the old mixer before a replacement claims its slot.
     pub fn reset(&mut self) {
-        #[cfg(feature = "pull-audio")]
+        #[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
+        self.drain_test_device();
+        drop(self.manager.take());
+        *self = Self::with_backend(
+            self.sample_rate,
+            self.host_output,
+            Arc::clone(&self.renderer_slot),
+        );
+    }
+
+    #[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
+    fn drain_test_device(&mut self) {
+        if let Some(manager) = self.manager.as_mut()
+            && let PlatformBackend::Device(backend, _) = manager.backend_mut()
         {
-            // Shut down the old owner before installing the replacement on
-            // the host's retained output slot. The backend drains queued
-            // immediate stops and detaches its renderer.
-            drop(self.manager.take());
-            *self = Self::with_backend(self.sample_rate, Arc::clone(&self.renderer_slot));
-        }
-        #[cfg(not(feature = "pull-audio"))]
-        {
-            *self = Self::new();
+            backend.on_start_processing();
+            let _ = backend.process();
         }
     }
 
-    #[cfg(feature = "pull-audio")]
+    pub(crate) fn uses_host_output(&self) -> bool {
+        self.host_output
+    }
+
+    /// Upstream host PCM output and the direct VM ABI share this same mixer.
+    pub fn render_host_pcm(&mut self, output: &mut [[f32; 2]]) -> Result<()> {
+        anyhow::ensure!(self.host_output, "audio is routed to a platform device");
+        self.manager.as_ref().context("audio mixer unavailable")?;
+        anyhow::ensure!(
+            super::pull_backend::pull_renderer_stereo(&self.renderer_slot, output),
+            "audio mixer unavailable"
+        );
+        Ok(())
+    }
+
     pub fn pull_output(&self) -> PullAudioOutput {
         PullAudioOutput(Arc::clone(&self.renderer_slot))
     }
 
-    #[cfg(feature = "pull-audio")]
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
 
-    #[cfg(feature = "pull-audio")]
     pub fn pull_pcm_f32(&self, out_interleaved: &mut [f32], channels: u32) -> usize {
         super::pull_backend::pull_renderer_f32(&self.renderer_slot, out_interleaved, channels)
     }
@@ -421,5 +474,59 @@ impl AudioHub {
     pub fn set_track_volume_raw_fade(&mut self, kind: TrackKind, volume_raw: u8, fade_ms: i64) {
         *self.track_base_mut(kind) = volume_raw;
         self.apply_track_volume_fade(kind, fade_ms);
+    }
+}
+
+#[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
+mod unified_host_output_tests {
+    use super::*;
+
+    fn generated_signal(rate: u32) -> StaticSoundData {
+        StaticSoundData {
+            sample_rate: rate,
+            frames: vec![
+                kira::Frame {
+                    left: 0.5,
+                    right: -0.25
+                };
+                2048
+            ]
+            .into(),
+            settings: Default::default(),
+            slice: None,
+        }
+    }
+
+    #[test]
+    fn upstream_stereo_and_direct_abi_share_the_same_owner_mixer() {
+        let rate = 44_100;
+        let mut a = AudioHub::with_backend(rate, true, Arc::new(Mutex::new(None)));
+        let mut b = AudioHub::with_backend(rate, true, Arc::new(Mutex::new(None)));
+        assert_eq!(a.sample_rate(), rate);
+        assert_eq!(b.sample_rate(), rate);
+        let retained = a.pull_output();
+        let _playing_a = a
+            .play_static(TrackKind::Se, generated_signal(rate))
+            .unwrap();
+        let _playing_b = b
+            .play_static(TrackKind::Se, generated_signal(rate))
+            .unwrap();
+        let mut raw = [[0.0; 2]; 128];
+        let mut interleaved = [0.0; 256];
+        a.render_host_pcm(&mut raw).unwrap();
+        assert_eq!(b.pull_output().pull_f32(&mut interleaved, 2), raw.len());
+        assert!(raw.iter().any(|p| p[0] > 0.0 && p[1] < 0.0));
+        for (pair, flat) in raw.iter().zip(interleaved.chunks_exact(2)) {
+            assert_eq!(*pair, [flat[0], flat[1]]);
+        }
+        a.reset();
+        assert!(a.uses_host_output());
+        assert_eq!(a.sample_rate(), rate);
+        assert_eq!(retained.pull_f32(&mut interleaved, 2), raw.len());
+        assert!(interleaved.iter().all(|v| *v == 0.0));
+        b.render_host_pcm(&mut raw).unwrap();
+        assert!(raw.iter().any(|p| p[0] > 0.0 && p[1] < 0.0));
+        let mut device = AudioHub::with_output(false);
+        assert!(device.render_host_pcm(&mut raw).is_err());
     }
 }

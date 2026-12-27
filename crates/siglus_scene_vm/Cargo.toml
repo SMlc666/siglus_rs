@@ -10,24 +10,28 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
+host-storage = ["dep:game-network", "siglus_assets/host-storage"]
 # The standalone .x viewer only needs the model parser and scene conversion.
-default = ["runtime", "device-audio", "desktop-icon", "desktop-controller"]
-# Urgal keeps standalone device integration separate from the VM runtime.
-device-audio = ["runtime", "kira/cpal"]
-desktop-controller = ["runtime", "dep:gilrs"]
-desktop-icon = ["runtime"]
-pull-audio = ["runtime"]
-configured-only-resources = ["runtime", "siglus_assets/configured-only-resources"]
+default = ["runtime", "desktop-icon"]
 g00 = ["dep:anyhow", "dep:image", "dep:siglus_assets"]
-runtime = [
-    "g00", "dep:rustc-hash", "dep:clap", "dep:bytemuck",
-    "dep:log", "dep:env_logger", "dep:chrono",
+runtime = ["engine", "desktop", "device-audio"]
+embedded = ["engine", "host-storage", "pull-audio"]
+desktop = ["engine", "dep:winit", "desktop-controller", "dep:egui", "dep:egui-wgpu", "dep:clap", "dep:env_logger"]
+device-audio = ["kira/cpal"]
+desktop-controller = ["dep:gilrs"]
+desktop-icon = ["desktop"]
+# The host PCM path and strict-resource admission do not require a desktop.
+pull-audio = ["engine"]
+configured-only-resources = ["engine", "siglus_assets/configured-only-resources"]
+engine = [
+    "g00", "dep:rustc-hash", "dep:bytemuck",
+    "dep:log", "dep:chrono",
     "dep:ab_glyph", "dep:unicode-width", "dep:unicode-segmentation", "dep:unicode-normalization",
     "dep:ttf-parser", "dep:encoding_rs", "dep:eluna", "dep:siglus_omv_decoder",
     "dep:na_mpeg2_decoder", "dep:wmv_decoder", "dep:siglus_key_recovery",
     "dep:serde_json", "dep:windows", "dep:kira",
-    "dep:wgpu", "dep:winit", "dep:pollster", "dep:raw-window-handle",
-    "dep:egui", "dep:egui-wgpu", "dep:ureq", "dep:getrandom_03",
+    "dep:wgpu", "dep:pollster", "dep:raw-window-handle",
+    "dep:ureq", "dep:getrandom_03",
     "dep:vitasdk-sys", "dep:ndk-context", "dep:android_logger", "dep:js-sys",
     "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:web-time",
     "dep:console_error_panic_hook", "dep:getrandom_02",
@@ -37,7 +41,7 @@ smb = ["runtime", "dep:game-network", "game-network/smb", "siglus_assets/smb"]
 # Replaces the monotonic clock with one advanced by hand
 # (`platform_time::advance_virtual_clock`), for deterministic replays of the
 # VM (examples/vm_replay.rs). Never enable it in a player.
-virtual-clock = ["runtime"]
+virtual-clock = ["engine"]
 
 [dependencies]
 game_fs = { path = "../game_fs" }
@@ -80,7 +84,7 @@ windows = { optional = true, version = "0.62", features = [
 ] }
 
 [target.'cfg(not(any(target_os = "horizon", target_os = "vita")))'.dependencies]
-kira = { optional = true, workspace = true }
+kira = { optional = true, version = "0.9", default-features = false, features = ["mp3", "ogg", "flac", "wav"] }
 wgpu = { optional = true, workspace = true }
 winit = { optional = true, workspace = true }
 pollster = { optional = true, workspace = true }
@@ -157,3 +161,7 @@ required-features = ["runtime"]
 [[example]]
 name = "vm_bench"
 required-features = ["runtime"]
+
+[[example]]
+name = "embedded"
+required-features = ["embedded"]

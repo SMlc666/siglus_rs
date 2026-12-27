@@ -11,17 +11,26 @@ pub use web_time::Instant;
 
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    not(feature = "virtual-clock")
+    not(any(feature = "virtual-clock", feature = "embedded"))
 ))]
 pub use std::time::Instant;
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "virtual-clock", feature = "embedded")
+))]
+pub use virtual_clock::Instant;
+#[cfg(any(feature = "virtual-clock", feature = "embedded"))]
+pub use virtual_clock::ScopedVirtualClock;
 #[cfg(feature = "virtual-clock")]
-pub use virtual_clock::{Instant, ScopedVirtualClock, advance_virtual_clock};
+pub use virtual_clock::advance_virtual_clock;
+#[cfg(feature = "embedded")]
+pub(crate) use virtual_clock::enter_host;
 
 /// A monotonic clock that only moves when told to, with the parts of
 /// `std::time::Instant`'s API the engine uses: VM replays then run the same
 /// on every machine and at any speed.
-#[cfg(feature = "virtual-clock")]
+#[cfg(any(feature = "virtual-clock", feature = "embedded"))]
 mod virtual_clock {
     use std::cell::RefCell;
     use std::ops::{Add, AddAssign, Sub, SubAssign};
@@ -34,6 +43,7 @@ mod virtual_clock {
     const EPOCH_NS: u64 = 86_400_000_000_000;
     // Keep the existing process clock for standalone replays and callers
     // that have not selected an embedded VM clock.
+    #[cfg(feature = "virtual-clock")]
     static NOW_NS: AtomicU64 = AtomicU64::new(EPOCH_NS);
 
     thread_local! {
@@ -51,24 +61,47 @@ mod virtual_clock {
         }
     }
 
+    // A guard cannot move to another thread while the thread-local owner is set.
+    pub(crate) struct ClockScope(
+        Option<Arc<AtomicU64>>,
+        std::marker::PhantomData<std::rc::Rc<()>>,
+    );
+
+    impl Drop for ClockScope {
+        fn drop(&mut self) {
+            ACTIVE_CLOCK.with(|active| {
+                active.replace(self.0.take());
+            });
+        }
+    }
+
+    fn enter_scope(clock: Option<&ScopedVirtualClock>) -> ClockScope {
+        let previous = ACTIVE_CLOCK.with(|active| active.replace(clock.map(|c| Arc::clone(&c.0))));
+        ClockScope(previous, std::marker::PhantomData)
+    }
+
+    // The upstream SiglusHost and a direct VM host now use the same owner
+    // clock and scope. A desktop host explicitly clears an outer host scope.
+    #[cfg(feature = "embedded")]
+    pub(crate) fn enter_host(clock: Option<&ScopedVirtualClock>) -> ClockScope {
+        enter_scope(clock)
+    }
+
     impl ScopedVirtualClock {
         /// Nest safely across host callbacks, and restore the prior clock
         /// on normal return or unwinding. Unscoped callers remain unchanged.
         pub fn with_scope<R>(&self, f: impl FnOnce() -> R) -> R {
-            struct Restore(Option<Arc<AtomicU64>>);
-            impl Drop for Restore {
-                fn drop(&mut self) {
-                    ACTIVE_CLOCK.with(|active| {
-                        active.replace(self.0.take());
-                    });
-                }
-            }
-            let previous = ACTIVE_CLOCK.with(|active| active.replace(Some(Arc::clone(&self.0))));
-            let _restore = Restore(previous);
+            let _restore = enter_scope(Some(self));
             f()
+        }
+
+        /// Advance only this owner; time is not shared with another host.
+        pub fn advance(&self, by: Duration) {
+            self.0.fetch_add(by.as_nanos() as u64, Ordering::SeqCst);
         }
     }
 
+    #[cfg(feature = "virtual-clock")]
     fn with_now<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
         ACTIVE_CLOCK.with(|active| {
             let active = active.borrow();
@@ -76,6 +109,7 @@ mod virtual_clock {
         })
     }
 
+    #[cfg(feature = "virtual-clock")]
     pub fn advance_virtual_clock(by: Duration) {
         with_now(|now| now.fetch_add(by.as_nanos() as u64, Ordering::SeqCst));
     }
@@ -85,7 +119,22 @@ mod virtual_clock {
 
     impl Instant {
         pub fn now() -> Self {
-            Self(with_now(|now| now.load(Ordering::SeqCst)))
+            if let Some(now) = ACTIVE_CLOCK.with(|active| {
+                active
+                    .borrow()
+                    .as_ref()
+                    .map(|clock| clock.load(Ordering::SeqCst))
+            }) {
+                return Self(now);
+            }
+            #[cfg(feature = "virtual-clock")]
+            return Self(NOW_NS.load(Ordering::SeqCst));
+            #[cfg(not(feature = "virtual-clock"))]
+            {
+                static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                let elapsed = EPOCH.get_or_init(std::time::Instant::now).elapsed();
+                Self(EPOCH_NS + elapsed.as_nanos() as u64)
+            }
         }
 
         pub fn elapsed(&self) -> Duration {
@@ -151,6 +200,39 @@ mod virtual_clock {
         use super::*;
 
         #[test]
+        fn scoped_owner_clock_is_independent_with_or_without_replay_feature() {
+            let a = ScopedVirtualClock::default();
+            let b = ScopedVirtualClock::default();
+            a.with_scope(|| {
+                let start = Instant::now();
+                a.advance(Duration::from_nanos(7));
+                b.with_scope(|| {
+                    assert_eq!(Instant::now().0, EPOCH_NS);
+                    b.advance(Duration::from_millis(48));
+                });
+                assert_eq!(start.elapsed(), Duration::from_nanos(7));
+            });
+            a.with_scope(|| assert_eq!(Instant::now().0, EPOCH_NS + 7));
+            b.with_scope(|| assert_eq!(Instant::now().0, EPOCH_NS + 48_000_000));
+        }
+
+        #[cfg(feature = "embedded")]
+        #[test]
+        fn an_unscoped_desktop_host_does_not_inherit_another_owner() {
+            let clock = ScopedVirtualClock::default();
+            clock.with_scope(|| {
+                clock.advance(Duration::from_millis(4));
+                let before = Instant::now();
+                {
+                    let _desktop = enter_host(None);
+                    assert!(ACTIVE_CLOCK.with(|slot| slot.borrow().is_none()));
+                }
+                assert_eq!(Instant::now(), before);
+            });
+        }
+
+        #[cfg(feature = "virtual-clock")]
+        #[test]
         fn scoped_virtual_clock_nested_and_unwind_restore() {
             let a = ScopedVirtualClock::default();
             let b = ScopedVirtualClock::default();
@@ -181,6 +263,27 @@ mod virtual_clock {
             b.with_scope(|| assert_eq!(Instant::now().0, EPOCH_NS + 50_000_000));
         }
 
+        #[test]
+        fn owner_scope_does_not_leak_to_another_thread() {
+            let a = ScopedVirtualClock::default();
+            a.with_scope(|| {
+                a.advance(Duration::from_millis(31));
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        assert!(ACTIVE_CLOCK.with(|slot| slot.borrow().is_none()));
+                        let b = ScopedVirtualClock::default();
+                        b.with_scope(|| {
+                            assert_eq!(Instant::now().0, EPOCH_NS);
+                            b.advance(Duration::from_millis(99));
+                        });
+                        assert!(ACTIVE_CLOCK.with(|slot| slot.borrow().is_none()));
+                    });
+                });
+                assert_eq!(Instant::now().0, EPOCH_NS + 31_000_000);
+            });
+        }
+
+        #[cfg(feature = "virtual-clock")]
         #[test]
         fn scoped_virtual_clock_does_not_leak_to_other_threads() {
             let a = ScopedVirtualClock::default();
