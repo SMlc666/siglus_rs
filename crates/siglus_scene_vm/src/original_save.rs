@@ -1181,11 +1181,11 @@ pub fn write_header_in_place(path: &Path, header: &OriginalSaveHeader) -> Result
     }
 }
 
-fn create_save_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_save_dir(path: &Path) -> std::io::Result<()> {
     if game_fs::scoped_provider_active() { game_fs::create_dir_all(path) } else { fs::create_dir_all(path) }
 }
 
-fn write_save_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_save_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if game_fs::scoped_provider_active() { game_fs::write(path, data) } else { fs::write(path, data) }
 }
 
