@@ -111,6 +111,96 @@ impl CommandContext {
         self.stage_button_focus.is_some()
     }
 
+    pub(super) fn stage_group_points(
+        &mut self,
+        owner: (u32, i64, usize),
+    ) -> Option<Vec<(usize, super::GroupChoice)>> {
+        let mut choices = Vec::new();
+        for target in self.stage_button_targets() {
+            let button = target.button;
+            if (button.form, button.stage, button.group) != (owner.0, owner.1, Some(owner.2)) {
+                continue;
+            }
+            if choices.len() == super::MAX_GROUP_CHOICES {
+                return None;
+            }
+            choices.push((
+                button.slot,
+                super::GroupChoice {
+                    number: i32::try_from(button.number)
+                        .ok()
+                        .filter(|number| *number >= 0)?,
+                    x: target.point.0,
+                    y: target.point.1,
+                },
+            ));
+        }
+        choices.sort_by_key(|(_, row)| row.number);
+        if choices
+            .windows(2)
+            .any(|rows| rows[0].1.number == rows[1].1.number)
+        {
+            return None;
+        }
+        // Independently reject a candidate point won by another button,
+        // covered by a disabled button, or tied in the real button manager.
+        // This does not move the cursor, change hover state, or play sounds.
+        choices.retain(|(slot, row)| self.stage_group_wins_at(owner, *slot, *row));
+        Some(choices)
+    }
+
+    fn stage_group_wins_at(
+        &mut self,
+        (form, stage, group): (u32, i64, usize),
+        slot: usize,
+        row: super::GroupChoice,
+    ) -> bool {
+        let Some(stage_form) = self.globals.stage_forms.get(&form) else {
+            return false;
+        };
+        let Some(objects) = stage_form.object_lists.get(&stage) else {
+            return false;
+        };
+        let embedded = stage_form.embedded_object_slots_by_stage.get(&stage);
+        let used = stage_form.object_slot_use.get(&stage);
+        let conditions = self.menu_conditions();
+        let mut best = None;
+        let mut tied = false;
+        for (index, object) in objects.iter().enumerate() {
+            if embedded.is_some_and(|slots| slots.contains(&index))
+                || !used
+                    .and_then(|flags| flags.get(index))
+                    .copied()
+                    .unwrap_or(true)
+            {
+                continue;
+            }
+            if let Some(hit) = super::hit_test_object_button_recursive(
+                &mut self.images,
+                &self.layers,
+                &self.gfx,
+                &self.ids,
+                &self.globals.syscom,
+                conditions,
+                stage,
+                group,
+                row.x,
+                row.y,
+                index,
+                object,
+                None,
+            ) {
+                super::merge_button_hit(&mut best, &mut tied, hit);
+            }
+        }
+        !tied
+            && best.is_some_and(|hit| {
+                hit.event_enabled
+                    && hit.runtime_slot == slot
+                    && hit.button_no == i64::from(row.number)
+            })
+    }
+
     fn stage_button_targets(&mut self) -> Vec<Target> {
         let Some(form_id) = self.active_button_stage_form_id() else {
             return Vec::new();

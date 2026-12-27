@@ -259,6 +259,34 @@ enum CallPropValue {
     StrList(Vec<String>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeSelector {
+    Selbtn(u64),
+    Group(u64),
+}
+
+#[derive(Clone, Copy)]
+enum ObservedSelectorReturn {
+    Selbtn(runtime::SelectedChoice),
+    Group(runtime::SelectedGroup),
+}
+
+impl ObservedSelectorReturn {
+    fn producer(self) -> NativeSelector {
+        match self {
+            Self::Selbtn(choice) => NativeSelector::Selbtn(choice.generation),
+            Self::Group(group) => NativeSelector::Group(group.generation),
+        }
+    }
+
+    fn value(self) -> i64 {
+        match self {
+            Self::Selbtn(choice) => choice.slot as i64,
+            Self::Group(group) => i64::from(group.number),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CallFrame {
     /// Original E_tnm_call_type on the callee frame: 0 NONE, 1 GOSUB, 2 FARCALL, 3 USER_CMD.
@@ -283,7 +311,7 @@ struct CallFrame {
     delayed_ret_form: Option<i32>,
     // Native SELBTN producer attached to this very delayed integer return.
     // Observation only, never serialized as part of a gameplay save.
-    delayed_selbtn_generation: Option<u64>,
+    delayed_native_selector: Option<NativeSelector>,
     user_props: Vec<CallProp>,
     int_args: Vec<i32>,
     str_args: Vec<String>,
@@ -765,7 +793,7 @@ impl<'a> SceneVm<'a> {
             frame_action_proc,
             arg_cnt,
             delayed_ret_form: None,
-            delayed_selbtn_generation: None,
+            delayed_native_selector: None,
             user_props: Vec::new(),
             int_args,
             str_args,
@@ -802,7 +830,7 @@ impl<'a> SceneVm<'a> {
         frame.frame_action_proc = frame_action_proc;
         frame.arg_cnt = arg_cnt;
         frame.delayed_ret_form = None;
-        frame.delayed_selbtn_generation = None;
+        frame.delayed_native_selector = None;
         frame.user_props.clear();
 
         if let Some((int_args, str_args)) = scratch_args {
@@ -826,7 +854,7 @@ impl<'a> SceneVm<'a> {
         frame.return_override = None;
         frame.button_wait = None;
         frame.delayed_ret_form = None;
-        frame.delayed_selbtn_generation = None;
+        frame.delayed_native_selector = None;
         // C_elm_call_list::sub_call() keeps the slot allocated and add_call()
         // reinitializes it on the next call. Keep the Rust frame allocated too
         // instead of reallocating CALL.L / CALL.K on every callback.
@@ -975,7 +1003,7 @@ impl<'a> SceneVm<'a> {
             frame_action_proc: false,
             arg_cnt: 0,
             delayed_ret_form: None,
-            delayed_selbtn_generation: None,
+            delayed_native_selector: None,
             user_props: Vec::new(),
             int_args: Self::blank_call_int_args(call_flag_count),
             str_args: Self::blank_call_str_args(call_flag_count),
@@ -1037,7 +1065,7 @@ impl<'a> SceneVm<'a> {
             frame_action_proc: false,
             arg_cnt: 0,
             delayed_ret_form: None,
-            delayed_selbtn_generation: None,
+            delayed_native_selector: None,
             user_props: Vec::new(),
             int_args: Self::blank_call_int_args(call_flag_count),
             str_args: Self::blank_call_str_args(call_flag_count),
@@ -4109,7 +4137,7 @@ impl<'a> SceneVm<'a> {
         self.element_points = point.element_points;
         self.call_stack = point.call_stack;
         for frame in &mut self.call_stack {
-            frame.delayed_selbtn_generation = None;
+            frame.delayed_native_selector = None;
         }
         self.ctx.expire_selbtn_delivery();
         self.gosub_return_stack = point.gosub_return_stack;
@@ -4185,10 +4213,22 @@ impl<'a> SceneVm<'a> {
     /// or stops the VM. There is no per-frame instruction quota here.
     pub fn run_script_proc_continue(&mut self) -> Result<bool> {
         self.ctx.expire_selbtn_delivery();
+        self.ctx.expire_group_delivery();
         self.run_script_proc_with_return_proof(None, &mut None)
     }
 
-    fn normal_selbtn_call_stack(&self) -> bool {
+    fn native_selector_still_blocks(&self, producer: NativeSelector) -> bool {
+        match producer {
+            NativeSelector::Selbtn(generation) => {
+                self.ctx.selbtn_return_generation() == Some(generation)
+            }
+            NativeSelector::Group(generation) => {
+                self.ctx.group_return_generation() == Some(generation)
+            }
+        }
+    }
+
+    fn normal_observed_call_stack(&self) -> bool {
         self.call_stack.iter().all(|frame| {
             !frame.frame_action_proc && !frame.excall_proc && frame.return_override.is_none()
         })
@@ -4205,22 +4245,60 @@ impl<'a> SceneVm<'a> {
     ) -> Result<(bool, Option<runtime::SelectedChoice>)> {
         let pending = self.ctx.take_pending_selbtn_delivery(selected)
             && !self.halted
-            && self.normal_selbtn_call_stack()
+            && self.normal_observed_call_stack()
             && self.call_stack.last().is_some_and(|frame| {
                 frame.delayed_ret_form == Some(self.cfg.fm_int)
-                    && frame.delayed_selbtn_generation == Some(selected.generation)
+                    && frame.delayed_native_selector
+                        == Some(NativeSelector::Selbtn(selected.generation))
             });
         self.begin_script_proc_pump();
         let mut consumed = None;
-        let running = self
-            .run_script_proc_with_return_proof(pending.then_some(selected), &mut consumed)?;
-        Ok((running, consumed))
+        let running = self.run_script_proc_with_return_proof(
+            pending.then_some(ObservedSelectorReturn::Selbtn(selected)),
+            &mut consumed,
+        )?;
+        Ok((
+            running,
+            match consumed {
+                Some(ObservedSelectorReturn::Selbtn(choice)) => Some(choice),
+                _ => None,
+            },
+        ))
+    }
+
+    /// Same ordinary SCRIPT pump, but bound to the exact native blocking
+    /// GROUP handle which pushed its button number on this release.
+    pub fn run_script_proc_observed_group(
+        &mut self,
+        selected: runtime::SelectedGroup,
+    ) -> Result<(bool, Option<runtime::SelectedGroup>)> {
+        let pending = self.ctx.take_pending_group_delivery(selected)
+            && !self.halted
+            && self.normal_observed_call_stack()
+            && self.call_stack.last().is_some_and(|frame| {
+                frame.delayed_ret_form == Some(self.cfg.fm_int)
+                    && frame.delayed_native_selector
+                        == Some(NativeSelector::Group(selected.generation))
+            });
+        self.begin_script_proc_pump();
+        let mut consumed = None;
+        let running = self.run_script_proc_with_return_proof(
+            pending.then_some(ObservedSelectorReturn::Group(selected)),
+            &mut consumed,
+        )?;
+        Ok((
+            running,
+            match consumed {
+                Some(ObservedSelectorReturn::Group(group)) => Some(group),
+                _ => None,
+            },
+        ))
     }
 
     fn run_script_proc_with_return_proof(
         &mut self,
-        expected: Option<runtime::SelectedChoice>,
-        returned: &mut Option<runtime::SelectedChoice>,
+        expected: Option<ObservedSelectorReturn>,
+        returned: &mut Option<ObservedSelectorReturn>,
     ) -> Result<bool> {
         if self.halted {
             return Ok(false);
@@ -4236,13 +4314,12 @@ impl<'a> SceneVm<'a> {
             return Ok(true);
         }
 
-        // The existing normal wait poll has just moved the genuine pending
-        // integer into the previously empty context stack. No callback or
-        // unrelated script instruction is allowed between here and the
-        // first delayed-return continuation.
+        // SELBTN's wait poll moves the accepted pending integer onto the
+        // context stack; GROUP pushes its accepted number in the dispatcher.
+        // No unrelated instruction may intervene before the delayed return.
         let mut expected = expected.filter(|choice| {
             self.ctx.wait.pending_value.is_none()
-                && matches!(self.ctx.stack.as_slice(), [Value::Int(slot)] if *slot == choice.slot as i64)
+                && matches!(self.ctx.stack.as_slice(), [Value::Int(value)] if *value == choice.value())
         });
         if !self.script_input_synced_this_frame {
             self.ctx.sync_script_input_from_runtime();
@@ -4280,14 +4357,15 @@ impl<'a> SceneVm<'a> {
     #[allow(dead_code)]
     fn step_inner(&mut self, respect_wait: bool) -> Result<bool> {
         self.ctx.expire_selbtn_delivery();
+        self.ctx.expire_group_delivery();
         self.step_inner_with_return_proof(respect_wait, None, &mut None)
     }
 
     fn step_inner_with_return_proof(
         &mut self,
         respect_wait: bool,
-        expected: Option<runtime::SelectedChoice>,
-        returned: &mut Option<runtime::SelectedChoice>,
+        expected: Option<ObservedSelectorReturn>,
+        returned: &mut Option<ObservedSelectorReturn>,
     ) -> Result<bool> {
         self.yield_safe_after_step = false;
         if self.halted {
@@ -4312,7 +4390,7 @@ impl<'a> SceneVm<'a> {
         if respect_wait {
             let delayed = match self.call_stack.last_mut() {
                 Some(frame) => frame.delayed_ret_form.take()
-                    .map(|rf| (rf, frame.delayed_selbtn_generation.take())),
+                    .map(|rf| (rf, frame.delayed_native_selector.take())),
                 None => self.delayed_ret_form.take().map(|rf| (rf, None)),
             };
             if let Some((rf, producer)) = delayed {
@@ -4321,14 +4399,14 @@ impl<'a> SceneVm<'a> {
                 } else {
                     let matched = expected.filter(|choice| {
                         rf == self.cfg.fm_int
-                            && producer == Some(choice.generation)
-                            && matches!(self.ctx.stack.as_slice(), [Value::Int(slot)] if *slot == choice.slot as i64)
+                            && producer == Some(choice.producer())
+                            && matches!(self.ctx.stack.as_slice(), [Value::Int(value)] if *value == choice.value())
                     });
                     let before = self.int_stack.len();
                     self.take_ctx_return(rf)?;
                     if let Some(choice) = matched
                         && self.int_stack.len() == before + 1
-                        && self.int_stack.last() == i32::try_from(choice.slot).ok().as_ref()
+                        && self.int_stack.last() == i32::try_from(choice.value()).ok().as_ref()
                     {
                         *returned = Some(choice);
                     }
@@ -8457,7 +8535,7 @@ impl<'a> SceneVm<'a> {
                         if self.ctx.wait_poll() {
                             if let Some(frame) = self.call_stack.last_mut() {
                                 frame.delayed_ret_form = Some(ret_form);
-                                frame.delayed_selbtn_generation = None;
+                                frame.delayed_native_selector = None;
                             } else {
                                 self.delayed_ret_form = Some(ret_form);
                             }
@@ -8519,24 +8597,39 @@ impl<'a> SceneVm<'a> {
 
                 self.sg_omv_trace_command("dispatch", &elm, form_id, op_id, al_id, ret_form, args);
 
-                let direct_selector = elm.len() == 1
-                    && ret_form == self.cfg.fm_int
+                let may_observe_selector =
+                    ret_form == self.cfg.fm_int && self.normal_observed_call_stack();
+                let direct_selector = may_observe_selector
+                    && elm.len() == 1
                     && matches!(
                         form_id,
                         codes::ELM_GLOBAL_SELBTN
                             | codes::ELM_GLOBAL_SELBTN_CANCEL
                             | codes::ELM_GLOBAL_SELBTN_START
-                    )
-                    && self.normal_selbtn_call_stack();
+                    );
                 let selector_before = direct_selector
                     .then(|| self.ctx.selbtn_return_generation())
                     .flatten();
+                let group_before = may_observe_selector
+                    .then(|| self.ctx.group_return_generation())
+                    .flatten();
                 let handled = runtime::dispatch_form_code(&mut self.ctx, form_id as u32, args);
-                if direct_selector && self.ctx.globals.pending_frame_action_finishes.is_empty() {
-                    selector_producer = self
+                if may_observe_selector && self.ctx.globals.pending_frame_action_finishes.is_empty()
+                {
+                    if direct_selector {
+                        selector_producer = self
+                            .ctx
+                            .selbtn_return_generation()
+                            .filter(|generation| Some(*generation) != selector_before)
+                            .map(NativeSelector::Selbtn);
+                    }
+                    if let Some(new_group) = self
                         .ctx
-                        .selbtn_return_generation()
-                        .filter(|generation| Some(*generation) != selector_before);
+                        .group_return_generation()
+                        .filter(|generation| Some(*generation) != group_before)
+                    {
+                        selector_producer = Some(NativeSelector::Group(new_group));
+                    }
                 }
                 if let Some(call) = self.ctx.vm_call.take() {
                     self.ctx.int_vec_pool.give(call.element);
@@ -8592,14 +8685,14 @@ impl<'a> SceneVm<'a> {
                 return Ok(());
             }
             if self.ctx.wait_poll() {
-                let producer = selector_producer.filter(|&generation| {
+                let producer = selector_producer.filter(|&producer| {
                     self.call_stack.len() == call_depth
-                        && self.normal_selbtn_call_stack()
-                        && self.ctx.selbtn_return_generation() == Some(generation)
+                        && self.normal_observed_call_stack()
+                        && self.native_selector_still_blocks(producer)
                 });
                 if let Some(frame) = self.call_stack.last_mut() {
                     frame.delayed_ret_form = Some(ret_form);
-                    frame.delayed_selbtn_generation =
+                    frame.delayed_native_selector =
                         producer.filter(|_| !frame.frame_action_proc && !frame.excall_proc);
                 } else {
                     self.delayed_ret_form = Some(ret_form);
@@ -9460,7 +9553,7 @@ impl<'a> SceneVm<'a> {
             frame_action_proc: false,
             arg_cnt: 0,
             delayed_ret_form: None,
-            delayed_selbtn_generation: None,
+            delayed_native_selector: None,
             user_props,
             int_args,
             str_args,
@@ -17374,7 +17467,7 @@ mod call_frame_save_metadata_tests {
             frame_action_proc: false,
             arg_cnt: 0,
             delayed_ret_form: None,
-            delayed_selbtn_generation: None,
+            delayed_native_selector: None,
             user_props: Vec::new(),
             int_args: Vec::new(),
             str_args: Vec::new(),
@@ -17526,7 +17619,7 @@ mod call_frame_save_metadata_tests {
             frame_action_proc: false,
             arg_cnt: 0,
             delayed_ret_form: None,
-            delayed_selbtn_generation: None,
+            delayed_native_selector: None,
             user_props: Vec::new(),
             int_args: Vec::new(),
             str_args: Vec::new(),

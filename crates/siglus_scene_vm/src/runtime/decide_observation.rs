@@ -232,6 +232,7 @@ impl CommandContext {
     /// Input routing and stock consumption never depend on these proofs.
     pub fn revalidate_decide_input_proofs(&mut self) {
         self.revalidate_selbtn_pointer();
+        self.revalidate_group_pointer();
         if self.decide_input.enter.is_some()
             && self.decide_input.enter != self.offered_enter_generation()
         {
@@ -248,6 +249,7 @@ impl CommandContext {
     pub fn invalidate_decide_pointer_proof(&mut self) {
         self.selbtn_input.delivery = None;
         self.selbtn_input.pointer = None;
+        self.invalidate_group_pointer_proof();
         self.decide_input.pointer = None;
     }
 
@@ -293,7 +295,9 @@ impl CommandContext {
         } else {
             None
         };
+        let group = fresh.then(|| self.fresh_group_target()).flatten();
         self.on_mouse_down(button);
+        self.record_group_press(group);
         if let Some(target) = choice
             && self.input.is_mouse_down(button)
             && self.globals.selbtn.pressed_index == Some(target.choice.slot)
