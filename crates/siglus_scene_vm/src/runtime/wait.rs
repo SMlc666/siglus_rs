@@ -926,6 +926,7 @@ pub struct VmWait {
     /// OBJBTNGROUP.SEL completes only when its button group decides or cancels.
     /// An unrelated click must not supply a default selection result.
     group_selection: Option<(u32, i64, usize)>,
+    group_generation: u64,
     /// TNM_PROC_TYPE_KEY_WAIT created by KEYLIST.WAIT/WAIT_FORCE.
     generic_key_wait: bool,
     generic_key_wait_generation: u64,
@@ -1395,6 +1396,7 @@ impl VmWait {
                 .unwrap_or(false);
             if !waiting {
                 self.group_selection = None;
+                self.group_generation = 0;
             }
         }
 
@@ -1550,6 +1552,26 @@ impl VmWait {
     pub fn wait_group_selection(&mut self, form_id: u32, stage_idx: i64, group_idx: usize) {
         self.mark_block_request();
         self.group_selection = Some((form_id, stage_idx, group_idx));
+        self.group_generation = 0;
+    }
+
+    pub(super) fn stamp_group_wait(&mut self, generation: u64) {
+        self.group_generation = generation;
+    }
+
+    pub(super) fn exclusive_group_wait(&self) -> Option<((u32, i64, usize), u64)> {
+        let owner = self.group_selection?;
+        (self.group_generation != 0
+            && !self.selbtn
+            && self.mwnd_selection.is_none()
+            && !self.message_key_after_reveal
+            && !self.waiting_for_key
+            && !self.generic_key_wait
+            && !self.message_key_wait
+            && self.pending_value.is_none()
+            && !self.system_modal
+            && !self.needs_continuous_frame())
+        .then_some((owner, self.group_generation))
     }
 
     pub(crate) fn button_selection_waiting(&self) -> bool {
@@ -2133,6 +2155,7 @@ impl VmWait {
         self.selbtn_generation = 0;
         self.mwnd_selection = None;
         self.group_selection = None;
+        self.group_generation = 0;
         self.until = None;
         self.mwnd_animation_wait = false;
         self.waiting_for_key = false;

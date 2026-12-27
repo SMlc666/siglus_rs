@@ -21,8 +21,10 @@ mod decide_observation;
 pub mod game_display_info;
 pub mod game_title;
 pub mod gan;
+mod group_observation;
 mod selbtn_observation;
 pub use decide_observation::{DecideAction, DecideScope, DecideWait, DecidedWait};
+pub use group_observation::{GroupChoice, GroupWait, MAX_GROUP_CHOICES, SelectedGroup};
 pub use selbtn_observation::{PointerReceipt, SelbtnChoice, SelbtnWait, SelectedChoice};
 pub mod globals;
 pub mod int_event;
@@ -465,6 +467,7 @@ pub struct CommandContext {
     pub wait: wait::VmWait,
     decide_input: decide_observation::DecideInputLedger,
     selbtn_input: selbtn_observation::SelbtnInputLedger,
+    group_input: group_observation::GroupInputLedger,
 
     /// Cooperative proc boundary generation. Form handlers bump this when they
     /// perform an original-engine proc switch/push.
@@ -1711,6 +1714,7 @@ impl CommandContext {
             wait: wait::VmWait::default(),
             decide_input: decide_observation::DecideInputLedger::default(),
             selbtn_input: selbtn_observation::SelbtnInputLedger::default(),
+            group_input: group_observation::GroupInputLedger::default(),
             proc_generation: 0,
             last_proc_kind: ProcKind::Script,
             net: net::TnmNet::default(),
@@ -3575,6 +3579,7 @@ impl CommandContext {
             return false;
         }
         let captured_by_button_manager = std::mem::take(&mut self.button_decide_capture);
+        let observed = self.group_input.releasing.take();
 
         self.update_object_button_hover();
         if self.handle_mwnd_message_button_mouse_up() {
@@ -3641,6 +3646,9 @@ impl CommandContext {
                                 )
                             })
                             .unwrap_or(false);
+                        let exact_hit = g.hit_runtime_slot == Some(action_slot)
+                            && g.hit_button_no == pushed
+                            && !g.hit_message_button;
                         if event_enabled && g.decide(pushed) {
                             if sg_debug_enabled() {
                                 eprintln!(
@@ -3681,6 +3689,16 @@ impl CommandContext {
                                     == Some((form_id, stage_idx, group_idx))
                                 {
                                     self.globals.focused_stage_group = None;
+                                    if let Some(target) = observed.filter(|target| {
+                                        exact_hit
+                                            && target.matches(
+                                                (form_id, stage_idx, group_idx),
+                                                action_slot,
+                                                pushed,
+                                            )
+                                    }) {
+                                        self.group_input.delivered = Some(target);
+                                    }
                                 }
                             }
                         }
@@ -3882,6 +3900,7 @@ impl CommandContext {
 
     pub fn on_key_down(&mut self, k: input::VmKey) {
         self.selbtn_input.delivery = None;
+        self.invalidate_group_pointer_proof();
         if self.controller.keyboard_event(k, true) {
             return;
         }
@@ -3891,6 +3910,7 @@ impl CommandContext {
     /// Returns true only when the key was translated into stage-button pointer input.
     pub(crate) fn on_compatibility_key_down(&mut self, k: input::VmKey) -> bool {
         self.selbtn_input.delivery = None;
+        self.invalidate_group_pointer_proof();
         self.on_key_down_inner(k, true)
     }
 
@@ -4032,6 +4052,7 @@ impl CommandContext {
         expected: Option<DecidedWait>,
     ) -> Option<DecidedWait> {
         self.selbtn_input.delivery = None;
+        self.invalidate_group_pointer_proof();
         if self.controller.keyboard_event(k, false) {
             return None;
         }
@@ -4257,6 +4278,7 @@ impl CommandContext {
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.selbtn_input.delivery = None;
+        self.expire_group_delivery();
         self.stage_button_focus = None;
         self.input.on_mouse_move(x, y);
         self.revalidate_selbtn_pointer();
@@ -4289,10 +4311,12 @@ impl CommandContext {
             return;
         }
         self.update_object_button_hover();
+        self.revalidate_group_pointer();
     }
 
     pub fn on_mouse_down(&mut self, b: input::VmMouseButton) {
         self.selbtn_input.delivery = None;
+        self.invalidate_group_pointer_proof();
         if b == input::VmMouseButton::Left {
             self.selbtn_input.pointer = None;
         }
@@ -4418,6 +4442,7 @@ impl CommandContext {
 
     pub fn on_mouse_up(&mut self, b: input::VmMouseButton) {
         self.selbtn_input.delivery = None;
+        self.invalidate_group_pointer_proof();
         self.take_selbtn_pointer_release(b, false);
         self.take_decide_pointer_release(b, false);
         self.dispatch_mouse_up(b, None, None);
@@ -4444,13 +4469,15 @@ impl CommandContext {
         position_valid: bool,
     ) -> Option<PointerReceipt> {
         self.selbtn_input.delivery = None;
+        self.prepare_group_release(b, position_valid);
         let choice = self.take_selbtn_pointer_release(b, position_valid);
         let expected = self.take_decide_pointer_release(b, position_valid);
         let receipt = self.dispatch_mouse_up(b, expected, choice);
+        let group = self.finish_group_release();
         if let Some(PointerReceipt::Selection(selected)) = receipt {
             self.selbtn_input.delivery = Some(selected);
         }
-        receipt
+        receipt.or_else(|| group.map(PointerReceipt::Group))
     }
 
     fn dispatch_mouse_up(
@@ -4524,6 +4551,7 @@ impl CommandContext {
 
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {
         self.selbtn_input.delivery = None;
+        self.invalidate_group_pointer_proof();
         let before = self.input.wheel_notches();
         self.input.on_mouse_wheel(delta_y);
         // Preserve partial trackpad movement until a full wheel step arrives.
@@ -4777,6 +4805,7 @@ impl CommandContext {
         // The observed immediate SCRIPT entry takes its receipt before this
         // ordinary poll. Any intervening ordinary poll expires the ticket.
         self.selbtn_input.delivery = None;
+        self.expire_group_delivery();
         self.poll_native_messagebox_result();
 
         // flow_proc.cpp::tnm_message_wait_proc(): click/message-skip first
@@ -5052,6 +5081,7 @@ impl CommandContext {
 
     pub fn tick_frame(&mut self) {
         self.selbtn_input.delivery = None;
+        self.expire_group_delivery();
         #[cfg(target_os = "vita")]
         self.movie.evict_idle_streams();
         let now = crate::platform_time::Instant::now();
@@ -11625,7 +11655,7 @@ fn hit_test_object_button_recursive(
     mx: i32,
     my: i32,
     obj_idx: usize,
-    obj: &mut globals::ObjectState,
+    obj: &globals::ObjectState,
     parent_state: Option<ParentRenderState>,
 ) -> Option<ButtonHitCandidate> {
     fn recurse(
@@ -11640,7 +11670,7 @@ fn hit_test_object_button_recursive(
         mx: i32,
         my: i32,
         obj_idx: usize,
-        obj: &mut globals::ObjectState,
+        obj: &globals::ObjectState,
         parent_state: Option<ParentRenderState>,
         inherited_owner: Option<ButtonOwnerInfo>,
     ) -> Option<ButtonHitCandidate> {
@@ -11693,7 +11723,7 @@ fn hit_test_object_button_recursive(
         let cur_parent_state =
             button_parent_render_state(layers, gfx, ids, stage_idx, obj_idx, obj, parent_state);
         let parent_sort = object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj);
-        for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
+        for (child_idx, child) in obj.runtime.child_objects.iter().enumerate() {
             if let Some(mut hit) = recurse(
                 images,
                 layers,

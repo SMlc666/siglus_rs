@@ -59,6 +59,7 @@ pub struct SelectedChoice {
 pub enum PointerReceipt {
     Decide(DecidedWait),
     Selection(SelectedChoice),
+    Group(super::SelectedGroup),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
