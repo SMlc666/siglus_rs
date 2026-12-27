@@ -60,6 +60,7 @@ pub enum PointerReceipt {
     Decide(DecidedWait),
     Selection(SelectedChoice),
     Group(super::SelectedGroup),
+    Mwnd(super::SelectedMwnd),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

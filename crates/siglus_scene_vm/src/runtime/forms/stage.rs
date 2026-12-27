@@ -442,7 +442,7 @@ fn layout_mwnd_choices(ctx: &CommandContext, m: &MwndState, items: &mut [MwndSel
     }
 }
 
-pub(crate) fn mwnd_selection_hit(m: &MwndState, x: i64, y: i64) -> Option<usize> {
+fn mwnd_choice_hit_extent(m: &MwndState) -> Option<(i64, i64)> {
     let sel = m.selection.as_ref()?;
     let (_, column_width, step) = choice_grid(m, sel.choices.len());
     let w = if m.mwnd_extend_type == 1 {
@@ -450,9 +450,24 @@ pub(crate) fn mwnd_selection_hit(m: &MwndState, x: i64, y: i64) -> Option<usize>
     } else {
         column_width
     };
+    Some((w, step))
+}
+
+pub(crate) fn mwnd_selection_hit(m: &MwndState, x: i64, y: i64) -> Option<usize> {
+    let sel = m.selection.as_ref()?;
+    let (w, step) = mwnd_choice_hit_extent(m)?;
     sel.choices.iter().position(|c| {
         c.kind == 1 && (0..w).contains(&(x - c.pos.0)) && (0..step).contains(&(y - c.pos.1))
     })
+}
+
+pub(crate) fn mwnd_choice_hit_point(m: &MwndState, slot: usize) -> Option<(i64, i64)> {
+    let c = m.selection.as_ref()?.choices.get(slot)?;
+    let (w, h) = mwnd_choice_hit_extent(m)?;
+    if c.kind != 1 || w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((c.pos.0.checked_add(w / 2)?, c.pos.1.checked_add(h / 2)?))
 }
 
 /// Stage aliases address a concrete list without an explicit stage index.
@@ -15764,7 +15779,7 @@ fn dispatch_mwnd_item_op(
                 result: crate::runtime::globals::TNM_GROUP_NOT_DECIDED,
             });
             ctx.globals.focused_stage_mwnd = Some((form_id, stage_idx, mwnd_idx));
-            ctx.wait.wait_mwnd_selection((form_id, stage_idx, mwnd_idx));
+            ctx.start_observed_mwnd_wait((form_id, stage_idx, mwnd_idx));
             true
         }
         MwndOpKind::Ruby => {

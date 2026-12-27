@@ -233,6 +233,7 @@ impl CommandContext {
     pub fn revalidate_decide_input_proofs(&mut self) {
         self.revalidate_selbtn_pointer();
         self.revalidate_group_pointer();
+        self.revalidate_mwnd_pointer();
         if self.decide_input.enter.is_some()
             && self.decide_input.enter != self.offered_enter_generation()
         {
@@ -250,6 +251,7 @@ impl CommandContext {
         self.selbtn_input.delivery = None;
         self.selbtn_input.pointer = None;
         self.invalidate_group_pointer_proof();
+        self.invalidate_mwnd_pointer_proof();
         self.decide_input.pointer = None;
     }
 
@@ -296,8 +298,10 @@ impl CommandContext {
             None
         };
         let group = fresh.then(|| self.fresh_group_target()).flatten();
+        let mwnd = fresh.then(|| self.fresh_mwnd_target()).flatten();
         self.on_mouse_down(button);
         self.record_group_press(group);
+        self.record_mwnd_press(mwnd);
         if let Some(target) = choice
             && self.input.is_mouse_down(button)
             && self.globals.selbtn.pressed_index == Some(target.choice.slot)

@@ -2357,6 +2357,35 @@ impl UiRuntime {
         }
     }
 
+    /// Project a genuine local choice hit point only for the settled native
+    /// message projection. An animated/transformed window is not admitted.
+    pub(super) fn observed_message_screen_point(
+        &self,
+        local_x: i64,
+        local_y: i64,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Option<(i32, i32)> {
+        if !self.mwnd.anim.visible || !self.mwnd.anim.target_visible {
+            return None;
+        }
+        let rect = self.window_rect(screen_w, screen_h);
+        let anim = self.current_window_anim(rect, screen_w, screen_h);
+        if anim.rotate != 0.0 || anim.scale_x != 1.0 || anim.scale_y != 1.0
+            || anim.dx != 0 || anim.dy != 0
+        {
+            return None;
+        }
+        let (mx, my, _, _) = self.msg_rect(screen_w, screen_h);
+        let slide = self.current_slide_offset_px();
+        let x = local_x.checked_add(i64::from(mx))?.checked_add(i64::from(slide))?;
+        let y = local_y.checked_add(i64::from(my))?;
+        if !(0..i64::from(screen_w)).contains(&x) || !(0..i64::from(screen_h)).contains(&y) {
+            return None;
+        }
+        Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?))
+    }
+
     pub(super) fn message_local_point(
         &self,
         mouse_x: i32,

@@ -70,6 +70,7 @@ impl CommandContext {
         self.globals.syscom.last_selection_message = message;
         self.wait.finish_mwnd_selection(result);
         self.request_sel_point_with_result(result);
+        self.record_mwnd_delivery((form, stage, window), result);
     }
 
     pub(super) fn handle_mwnd_selection_key(&mut self, key: VmKey) -> bool {
@@ -104,18 +105,22 @@ impl CommandContext {
         true
     }
 
-    fn mwnd_choice_at_pointer(&mut self) -> Option<usize> {
+    pub(super) fn mwnd_choice_at_pointer(&self) -> Option<usize> {
         let (x, y) = self.ui.message_local_point(
             self.input.mouse_x,
             self.input.mouse_y,
             self.screen_w,
             self.screen_h,
         )?;
-        stage::mwnd_selection_hit(
-            self.focused_choice_window()?,
-            x.floor() as i64,
-            y.floor() as i64,
-        )
+        let (form, stage, window) = self.globals.focused_stage_mwnd?;
+        let mwnd = self
+            .globals
+            .stage_forms
+            .get(&form)?
+            .mwnd_lists
+            .get(&stage)?
+            .get(window)?;
+        stage::mwnd_selection_hit(mwnd, x.floor() as i64, y.floor() as i64)
     }
 
     pub(super) fn hover_mwnd_choice(&mut self) -> bool {

@@ -12,6 +12,7 @@ pub mod graphics;
 pub mod input;
 mod input_scenes;
 mod mwnd_selection;
+mod mwnd_observation;
 #[cfg(test)]
 mod native_behavior_tests;
 pub mod opcode;
@@ -25,6 +26,7 @@ mod group_observation;
 mod selbtn_observation;
 pub use decide_observation::{DecideAction, DecideScope, DecideWait, DecidedWait};
 pub use group_observation::{GroupChoice, GroupWait, MAX_GROUP_CHOICES, SelectedGroup};
+pub use mwnd_observation::{MwndChoice, MwndWait, SelectedMwnd};
 pub use selbtn_observation::{PointerReceipt, SelbtnChoice, SelbtnWait, SelectedChoice};
 pub mod globals;
 pub mod int_event;
@@ -468,6 +470,7 @@ pub struct CommandContext {
     decide_input: decide_observation::DecideInputLedger,
     selbtn_input: selbtn_observation::SelbtnInputLedger,
     group_input: group_observation::GroupInputLedger,
+    mwnd_input: mwnd_observation::MwndInputLedger,
 
     /// Cooperative proc boundary generation. Form handlers bump this when they
     /// perform an original-engine proc switch/push.
@@ -1718,6 +1721,7 @@ impl CommandContext {
             decide_input: decide_observation::DecideInputLedger::default(),
             selbtn_input: selbtn_observation::SelbtnInputLedger::default(),
             group_input: group_observation::GroupInputLedger::default(),
+            mwnd_input: mwnd_observation::MwndInputLedger::default(),
             proc_generation: 0,
             last_proc_kind: ProcKind::Script,
             net: net::TnmNet::default(),
@@ -3904,6 +3908,7 @@ impl CommandContext {
     pub fn on_key_down(&mut self, k: input::VmKey) {
         self.selbtn_input.delivery = None;
         self.invalidate_group_pointer_proof();
+        self.invalidate_mwnd_pointer_proof();
         if self.controller.keyboard_event(k, true) {
             return;
         }
@@ -3914,6 +3919,7 @@ impl CommandContext {
     pub(crate) fn on_compatibility_key_down(&mut self, k: input::VmKey) -> bool {
         self.selbtn_input.delivery = None;
         self.invalidate_group_pointer_proof();
+        self.invalidate_mwnd_pointer_proof();
         self.on_key_down_inner(k, true)
     }
 
@@ -4056,6 +4062,7 @@ impl CommandContext {
     ) -> Option<DecidedWait> {
         self.selbtn_input.delivery = None;
         self.invalidate_group_pointer_proof();
+        self.invalidate_mwnd_pointer_proof();
         if self.controller.keyboard_event(k, false) {
             return None;
         }
@@ -4282,9 +4289,11 @@ impl CommandContext {
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
         self.selbtn_input.delivery = None;
         self.expire_group_delivery();
+        self.expire_mwnd_delivery();
         self.stage_button_focus = None;
         self.input.on_mouse_move(x, y);
         self.revalidate_selbtn_pointer();
+        self.revalidate_mwnd_pointer();
         if self.update_editbox_drag_selection() {
             return;
         }
@@ -4320,6 +4329,7 @@ impl CommandContext {
     pub fn on_mouse_down(&mut self, b: input::VmMouseButton) {
         self.selbtn_input.delivery = None;
         self.invalidate_group_pointer_proof();
+        self.invalidate_mwnd_pointer_proof();
         if b == input::VmMouseButton::Left {
             self.selbtn_input.pointer = None;
         }
@@ -4446,6 +4456,7 @@ impl CommandContext {
     pub fn on_mouse_up(&mut self, b: input::VmMouseButton) {
         self.selbtn_input.delivery = None;
         self.invalidate_group_pointer_proof();
+        self.invalidate_mwnd_pointer_proof();
         self.take_selbtn_pointer_release(b, false);
         self.take_decide_pointer_release(b, false);
         self.dispatch_mouse_up(b, None, None);
@@ -4473,14 +4484,16 @@ impl CommandContext {
     ) -> Option<PointerReceipt> {
         self.selbtn_input.delivery = None;
         self.prepare_group_release(b, position_valid);
+        self.prepare_mwnd_release(b, position_valid);
         let choice = self.take_selbtn_pointer_release(b, position_valid);
         let expected = self.take_decide_pointer_release(b, position_valid);
         let receipt = self.dispatch_mouse_up(b, expected, choice);
         let group = self.finish_group_release();
+        let mwnd = self.finish_mwnd_release();
         if let Some(PointerReceipt::Selection(selected)) = receipt {
             self.selbtn_input.delivery = Some(selected);
         }
-        receipt.or_else(|| group.map(PointerReceipt::Group))
+        receipt.or_else(|| group.map(PointerReceipt::Group)).or_else(|| mwnd.map(PointerReceipt::Mwnd))
     }
 
     fn dispatch_mouse_up(
@@ -4511,7 +4524,8 @@ impl CommandContext {
             }
         }
         if self.release_mwnd_choice(b) {
-            // This native message-window branch is not a SELBTN receipt.
+            // The native message-window decision is independently observed by
+            // the MWND ledger; it is never a SELBTN or GROUP receipt.
             return None;
         }
         let left_down_up =
@@ -4555,6 +4569,7 @@ impl CommandContext {
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {
         self.selbtn_input.delivery = None;
         self.invalidate_group_pointer_proof();
+        self.invalidate_mwnd_pointer_proof();
         let before = self.input.wheel_notches();
         self.input.on_mouse_wheel(delta_y);
         // Preserve partial trackpad movement until a full wheel step arrives.
@@ -4809,6 +4824,7 @@ impl CommandContext {
         // ordinary poll. Any intervening ordinary poll expires the ticket.
         self.selbtn_input.delivery = None;
         self.expire_group_delivery();
+        self.expire_mwnd_delivery();
         self.poll_native_messagebox_result();
 
         // flow_proc.cpp::tnm_message_wait_proc(): click/message-skip first
@@ -5085,6 +5101,7 @@ impl CommandContext {
     pub fn tick_frame(&mut self) {
         self.selbtn_input.delivery = None;
         self.expire_group_delivery();
+        self.expire_mwnd_delivery();
         #[cfg(target_os = "vita")]
         self.movie.evict_idle_streams();
         let now = crate::platform_time::Instant::now();
