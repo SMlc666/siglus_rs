@@ -413,7 +413,7 @@ fn twitter_request(
 fn persist_state(project_dir: &Path, state: &TwitterState) -> Result<()> {
     let path = state_path(project_dir);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        original_save::create_save_dir(parent)
             .with_context(|| format!("create Twitter state directory {}", parent.display()))?;
     }
     let values = [
@@ -433,7 +433,10 @@ fn persist_state(project_dir: &Path, state: &TwitterState) -> Result<()> {
         body.push_str(&percent_encode(value));
         body.push('\n');
     }
-    fs::write(&path, body).with_context(|| format!("write Twitter state {}", path.display()))
+    original_save::write_save_bytes(&path, body.as_bytes())
+        .with_context(|| format!("write Twitter state {}", path.display()))?;
+    crate::resource::invalidate_game_path_cache(&path);
+    Ok(())
 }
 
 pub fn save_state(ctx: &CommandContext) -> Result<()> {
@@ -446,7 +449,14 @@ pub fn ensure_state_loaded(ctx: &mut CommandContext) {
     }
     ctx.globals.twitter.loaded = true;
     let path = state_path(&ctx.project_dir);
-    let Ok(text) = fs::read_to_string(&path) else {
+    // In an embedded runtime the save path can be a virtual namespace,
+    // not a physical directory. A refused provider read has no host fallback.
+    let text = if game_fs::scoped_provider_active() {
+        game_fs::read_to_string(&path)
+    } else {
+        fs::read_to_string(&path)
+    };
+    let Ok(text) = text else {
         return;
     };
     for line in text.lines() {
@@ -703,6 +713,201 @@ fn json_error_message(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::io;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    struct GeneratedRoot(PathBuf);
+
+    impl GeneratedRoot {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "siglus-generated-sidecar-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for GeneratedRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // Only records routing of an empty, generated sidecar. No account or
+    // token values and no existing on-disk sidecar are read by these tests.
+    struct SidecarProvider {
+        dir: PathBuf,
+        writable: bool,
+        created: AtomicUsize,
+        writes: AtomicUsize,
+        reads: AtomicUsize,
+        present: AtomicBool,
+    }
+
+    impl SidecarProvider {
+        fn new(dir: &Path, writable: bool) -> Arc<Self> {
+            Arc::new(Self {
+                dir: dir.to_owned(),
+                writable,
+                created: AtomicUsize::new(0),
+                writes: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+                present: AtomicBool::new(false),
+            })
+        }
+
+        fn permit(&self) -> io::Result<()> {
+            if self.writable {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.created.load(Ordering::Relaxed),
+                self.writes.load(Ordering::Relaxed),
+                self.reads.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl game_fs::GameFsProvider for SidecarProvider {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            assert_eq!(path, self.dir.join(TWITTER_STATE_FILE));
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.permit()?;
+            if self.present.load(Ordering::Relaxed) {
+                Ok(Vec::new())
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        }
+
+        fn write(&self, path: &Path, _: &[u8]) -> io::Result<()> {
+            assert_eq!(path, self.dir.join(TWITTER_STATE_FILE));
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.permit()?;
+            self.present.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+            assert_eq!(path, self.dir);
+            self.created.fetch_add(1, Ordering::Relaxed);
+            self.permit()
+        }
+
+        fn remove_file(&self, _: &Path) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn remove_dir_all(&self, _: &Path) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn read_dir(&self, _: &Path) -> io::Result<game_fs::ReadDir> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn is_file(&self, _: &Path) -> bool {
+            false
+        }
+
+        fn is_dir(&self, _: &Path) -> bool {
+            false
+        }
+
+        fn file_len(&self, _: &Path) -> io::Result<u64> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn open(&self, _: &Path) -> io::Result<Box<dyn game_fs::ReadSeek>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn canonicalize(&self, _: &Path) -> io::Result<PathBuf> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[test]
+    fn sidecar_routes_each_scoped_save_owner_without_physical_fallback() {
+        let root = GeneratedRoot::new();
+        // Both owners use the same virtual name. The real path would only be
+        // this disposable child if an implementation wrongly bypassed VFS.
+        let virtual_save = root.0.join("virtual_save");
+        let a = SidecarProvider::new(&virtual_save, true);
+        let b = SidecarProvider::new(&virtual_save, true);
+        let project_a = root.0.join("a");
+        let project_b = root.0.join("b");
+        let state = TwitterState::default();
+        game_fs::with_provider(a.clone(), || {
+            original_save::with_host_save_dir(&virtual_save, || {
+                persist_state(&project_a, &state).unwrap();
+            })
+        });
+        assert!(!virtual_save.exists(), "sidecar escaped scoped provider");
+        assert_eq!(a.counts(), (1, 1, 0));
+        assert_eq!(b.counts(), (0, 0, 0));
+        assert!(!b.present.load(Ordering::Relaxed));
+
+        let mut ctx_b = CommandContext::new(project_b.clone());
+        game_fs::with_provider(b.clone(), || {
+            original_save::with_host_save_dir(&virtual_save, || {
+                ensure_state_loaded(&mut ctx_b);
+                persist_state(&project_b, &state).unwrap();
+            })
+        });
+        let mut ctx_a = CommandContext::new(project_a);
+        game_fs::with_provider(a.clone(), || {
+            original_save::with_host_save_dir(&virtual_save, || {
+                ensure_state_loaded(&mut ctx_a);
+            })
+        });
+        assert_eq!(a.counts(), (1, 1, 1));
+        assert_eq!(b.counts(), (1, 1, 1));
+        assert!(
+            !virtual_save.exists(),
+            "sidecar escaped separate save roots"
+        );
+        assert!(!root.0.join("a/savedata").exists());
+        assert!(!root.0.join("b/savedata").exists());
+    }
+
+    #[test]
+    fn sidecar_no_writable_save_root_does_not_fall_back_to_host_fs() {
+        let root = GeneratedRoot::new();
+        let virtual_save = root.0.join("virtual_save");
+        let provider = SidecarProvider::new(&virtual_save, false);
+        let project = root.0.join("game");
+        let result = game_fs::with_provider(provider.clone(), || {
+            original_save::with_host_save_dir(&virtual_save, || {
+                persist_state(&project, &TwitterState::default())
+            })
+        });
+        assert!(
+            result.is_err(),
+            "no-save provider must refuse state persistence"
+        );
+        assert_eq!(provider.counts(), (1, 0, 0));
+        assert!(!virtual_save.exists());
+        assert!(!project.join("savedata").exists());
+        let mut ctx = CommandContext::new(project);
+        game_fs::with_provider(provider.clone(), || {
+            original_save::with_host_save_dir(&virtual_save, || ensure_state_loaded(&mut ctx))
+        });
+        assert_eq!(provider.counts(), (1, 0, 1));
+    }
 
     #[test]
     fn percent_encoding_matches_oauth_rules() {
