@@ -263,12 +263,14 @@ enum CallPropValue {
 enum NativeSelector {
     Selbtn(u64),
     Group(u64),
+    Mwnd(u64),
 }
 
 #[derive(Clone, Copy)]
 enum ObservedSelectorReturn {
     Selbtn(runtime::SelectedChoice),
     Group(runtime::SelectedGroup),
+    Mwnd(runtime::SelectedMwnd),
 }
 
 impl ObservedSelectorReturn {
@@ -276,6 +278,7 @@ impl ObservedSelectorReturn {
         match self {
             Self::Selbtn(choice) => NativeSelector::Selbtn(choice.generation),
             Self::Group(group) => NativeSelector::Group(group.generation),
+            Self::Mwnd(mwnd) => NativeSelector::Mwnd(mwnd.generation),
         }
     }
 
@@ -283,6 +286,7 @@ impl ObservedSelectorReturn {
         match self {
             Self::Selbtn(choice) => choice.slot as i64,
             Self::Group(group) => i64::from(group.number),
+            Self::Mwnd(mwnd) => mwnd.slot as i64,
         }
     }
 }
@@ -4214,6 +4218,7 @@ impl<'a> SceneVm<'a> {
     pub fn run_script_proc_continue(&mut self) -> Result<bool> {
         self.ctx.expire_selbtn_delivery();
         self.ctx.expire_group_delivery();
+        self.ctx.expire_mwnd_delivery();
         self.run_script_proc_with_return_proof(None, &mut None)
     }
 
@@ -4224,6 +4229,9 @@ impl<'a> SceneVm<'a> {
             }
             NativeSelector::Group(generation) => {
                 self.ctx.group_return_generation() == Some(generation)
+            }
+            NativeSelector::Mwnd(generation) => {
+                self.ctx.mwnd_return_generation() == Some(generation)
             }
         }
     }
@@ -4295,6 +4303,32 @@ impl<'a> SceneVm<'a> {
         ))
     }
 
+    /// Observe the real delayed integer return from an independently owned
+    /// message-window selection, after its own normal pointer release.
+    pub fn run_script_proc_observed_mwnd(
+        &mut self,
+        selected: runtime::SelectedMwnd,
+    ) -> Result<(bool, Option<runtime::SelectedMwnd>)> {
+        let pending = self.ctx.take_pending_mwnd_delivery(selected)
+            && !self.halted
+            && self.normal_observed_call_stack()
+            && self.call_stack.last().is_some_and(|frame| {
+                frame.delayed_ret_form == Some(self.cfg.fm_int)
+                    && frame.delayed_native_selector
+                        == Some(NativeSelector::Mwnd(selected.generation))
+            });
+        self.begin_script_proc_pump();
+        let mut consumed = None;
+        let running = self.run_script_proc_with_return_proof(
+            pending.then_some(ObservedSelectorReturn::Mwnd(selected)),
+            &mut consumed,
+        )?;
+        Ok((running, match consumed {
+            Some(ObservedSelectorReturn::Mwnd(mwnd)) => Some(mwnd),
+            _ => None,
+        }))
+    }
+
     fn run_script_proc_with_return_proof(
         &mut self,
         expected: Option<ObservedSelectorReturn>,
@@ -4358,6 +4392,7 @@ impl<'a> SceneVm<'a> {
     fn step_inner(&mut self, respect_wait: bool) -> Result<bool> {
         self.ctx.expire_selbtn_delivery();
         self.ctx.expire_group_delivery();
+        self.ctx.expire_mwnd_delivery();
         self.step_inner_with_return_proof(respect_wait, None, &mut None)
     }
 
@@ -8613,6 +8648,9 @@ impl<'a> SceneVm<'a> {
                 let group_before = may_observe_selector
                     .then(|| self.ctx.group_return_generation())
                     .flatten();
+                let mwnd_before = may_observe_selector
+                    .then(|| self.ctx.mwnd_return_generation())
+                    .flatten();
                 let handled = runtime::dispatch_form_code(&mut self.ctx, form_id as u32, args);
                 if may_observe_selector && self.ctx.globals.pending_frame_action_finishes.is_empty()
                 {
@@ -8629,6 +8667,13 @@ impl<'a> SceneVm<'a> {
                         .filter(|generation| Some(*generation) != group_before)
                     {
                         selector_producer = Some(NativeSelector::Group(new_group));
+                    }
+                    if let Some(new_mwnd) = self
+                        .ctx
+                        .mwnd_return_generation()
+                        .filter(|generation| Some(*generation) != mwnd_before)
+                    {
+                        selector_producer = Some(NativeSelector::Mwnd(new_mwnd));
                     }
                 }
                 if let Some(call) = self.ctx.vm_call.take() {

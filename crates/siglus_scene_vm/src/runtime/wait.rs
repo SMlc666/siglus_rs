@@ -923,6 +923,7 @@ pub struct VmWait {
     selbtn: bool,
     selbtn_generation: u64,
     pub(crate) mwnd_selection: Option<(u32, i64, usize)>,
+    mwnd_selection_generation: u64,
     /// OBJBTNGROUP.SEL completes only when its button group decides or cancels.
     /// An unrelated click must not supply a default selection result.
     group_selection: Option<(u32, i64, usize)>,
@@ -1489,10 +1490,31 @@ impl VmWait {
     pub fn wait_mwnd_selection(&mut self, target: (u32, i64, usize)) {
         self.mark_block_request();
         self.mwnd_selection = Some(target);
+        self.mwnd_selection_generation = 0;
+    }
+
+    pub(super) fn stamp_mwnd_selection_wait(&mut self, generation: u64) {
+        self.mwnd_selection_generation = generation;
+    }
+
+    pub(super) fn exclusive_mwnd_selection_wait(&self) -> Option<((u32, i64, usize), u64)> {
+        let owner = self.mwnd_selection?;
+        (self.mwnd_selection_generation != 0
+            && !self.selbtn
+            && self.group_selection.is_none()
+            && !self.message_key_after_reveal
+            && !self.waiting_for_key
+            && !self.generic_key_wait
+            && !self.message_key_wait
+            && self.pending_value.is_none()
+            && !self.system_modal
+            && !self.needs_continuous_frame())
+        .then_some((owner, self.mwnd_selection_generation))
     }
 
     pub(super) fn finish_mwnd_selection(&mut self, result: i64) {
         self.mwnd_selection = None;
+        self.mwnd_selection_generation = 0;
         self.pending_value = Some(Value::Int(result));
     }
 
@@ -2154,6 +2176,7 @@ impl VmWait {
         self.selbtn = false;
         self.selbtn_generation = 0;
         self.mwnd_selection = None;
+        self.mwnd_selection_generation = 0;
         self.group_selection = None;
         self.group_generation = 0;
         self.until = None;
