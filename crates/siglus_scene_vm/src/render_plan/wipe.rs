@@ -1,8 +1,6 @@
 //! Per-draw constants shared by the desktop, Switch and Vita wipe shaders.
 //! See eng_disp_wipe.cpp and the corresponding shader.cfx preshaders.
 
-use std::cell::Cell;
-
 pub(super) fn raster(kind: i32, opt: &[f32; 16], p: f32) -> [f32; 4] {
     let cross = kind == 220;
     let t = if !cross && opt[4] != 0.0 { 1.0 - p } else { p };
@@ -86,21 +84,23 @@ fn envelope(kind: f32, p: f32) -> f32 {
 
 // Use the Windows rand() recurrence for visual jitter without advancing
 // the script RNG or changing the stable seed of generated wipe masks.
-fn quake_coordinate(extent: f32) -> f32 {
-    thread_local! {
-        static STATE: Cell<u32> = const { Cell::new(1) };
-    }
-    let next = STATE.get().wrapping_mul(214013).wrapping_add(2531011);
-    STATE.set(next);
-    let value = (next >> 16) & 0x7fff;
+fn quake_coordinate(state: &mut u32, extent: f32) -> f32 {
+    *state = state.wrapping_mul(214013).wrapping_add(2531011);
+    let value = (*state >> 16) & 0x7fff;
     (value % extent as u32) as f32 / extent
 }
 
-pub(super) fn blur(kind: i32, opt: &[f32; 16], p: f32, [w, h]: [f32; 2]) -> [f32; 4] {
+pub(super) fn blur(
+    kind: i32,
+    opt: &[f32; 16],
+    p: f32,
+    [w, h]: [f32; 2],
+    quake: &mut u32,
+) -> [f32; 4] {
     let (x, y, i) = if kind <= 241 {
         (opt[0] / w, opt[1] / h, 2)
     } else {
-        (quake_coordinate(w), quake_coordinate(h), 0)
+        (quake_coordinate(quake, w), quake_coordinate(quake, h), 0)
     };
     let tr = (255.0 * envelope(opt[i], p)).trunc();
     let alpha = if opt[i + 1] != 0.0 { 255.0 - tr } else { tr };

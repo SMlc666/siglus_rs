@@ -184,6 +184,7 @@ pub struct Renderer {
     wipe_a: RenderTargetTexture,
     wipe_b: RenderTargetTexture,
     wipe_mask_cache: Option<(WipeMaskCacheKey, GpuTexture)>,
+    wipe_effects: WipeEffectState,
     shadow_map: RenderTargetTexture,
     shadow_depth: DepthTexture,
     /// The scene/wipe targets and `depth` have the logical size (they are
@@ -1079,6 +1080,7 @@ impl Renderer {
             wipe_a,
             wipe_b,
             wipe_mask_cache: None,
+            wipe_effects: WipeEffectState::default(),
             shadow_map,
             shadow_depth,
             offscreen_ready: false,
@@ -1749,10 +1751,11 @@ impl Renderer {
             self.ensure_generated_wipe_mask(wipe)?;
         }
 
-        let uniform = wipe_uniform(
+        let uniform = wipe_uniform_for_session(
             wipe,
             self.logical_width.max(1.0),
             self.logical_height.max(1.0),
+            &mut self.wipe_effects,
         );
         let uniform_buffer = self
             .device

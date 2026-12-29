@@ -53,7 +53,9 @@ pub mod render_math;
 #[cfg(feature = "engine")]
 pub(crate) mod render_plan;
 #[cfg(feature = "engine")]
-pub use render_plan::{GeneratedWipeMaskCache, PageWipeDraw, PageWipeVertex, build_page_wipe_draws};
+pub use render_plan::{
+    GeneratedWipeMaskCache, PageWipeDraw, PageWipeVertex, WipeEffectState, build_page_wipe_draws,
+};
 #[cfg(feature = "engine")]
 pub mod resource;
 #[cfg(feature = "engine")]

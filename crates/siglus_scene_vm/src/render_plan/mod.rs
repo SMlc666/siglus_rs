@@ -3002,34 +3002,135 @@ pub fn build_page_wipe_draws(
     }
 }
 
-/// The wipe compositor's parameters (`WIPE_SHADER`'s uniform) for `wipe`
-/// on a `logical_w` x `logical_h` screen.
-pub(crate) fn wipe_uniform(wipe: &WipeRenderPlan, logical_w: f32, logical_h: f32) -> WipeUniform {
+/// Computes the derived draw constants for full-scene WIPE shaders.
+/// Keep one state per renderer/native session. Only the quake families
+/// advance it; it never touches script RNG or the generated mask seed.
+#[derive(Debug, Clone, Copy)]
+pub struct WipeEffectState {
+    quake: u32,
+}
+
+impl Default for WipeEffectState {
+    fn default() -> Self {
+        Self { quake: 1 }
+    }
+}
+
+impl WipeEffectState {
+    /// Returns four derived shader constants for the parameterized families,
+    /// or None when the compositor consumes only the raw options.
+    /// Evaluate exactly once for each submitted frame, before any renderer
+    /// replay/snapshot that reads the frozen constants.
+    pub fn parameters(
+        &mut self,
+        wipe: &WipeRenderPlan,
+        logical_width: f32,
+        logical_height: f32,
+    ) -> Option<[f32; 4]> {
+        self.effect(
+            wipe.wipe_type,
+            &wipe_options(wipe),
+            wipe.progress.clamp(0.0, 1.0),
+            [logical_width.max(1.0), logical_height.max(1.0)],
+        )
+    }
+
+    fn effect(
+        &mut self,
+        kind: i32,
+        values: &[f32; 16],
+        progress: f32,
+        size: [f32; 2],
+    ) -> Option<[f32; 4]> {
+        Some(match kind {
+            220 | 221 => wipe::raster(kind, values, progress),
+            230 | 231 => wipe::mosaic(kind, values, progress),
+            240..=243 => wipe::blur(kind, values, progress, size, &mut self.quake),
+            901 => {
+                let t = if values[0] == 0.0 {
+                    progress
+                } else {
+                    1.0 - progress
+                };
+                let angle = (3600.0 * values[2] * progress).trunc() * 0.1;
+                let (sin, cos) = angle.to_radians().sin_cos();
+                [cos, sin, values[1] * 0.001 * t * t, 0.0]
+            }
+            _ => return None,
+        })
+    }
+}
+
+fn wipe_options(wipe: &WipeRenderPlan) -> [f32; 16] {
     let mut values = [0.0f32; 16];
     for (dst, src) in values.iter_mut().zip(wipe.option.iter().copied()) {
         *dst = src as f32;
     }
+    values
+}
+
+/// Console paths and standalone shader probes retain their upstream
+/// per-thread behavioral contract. Hosted renderers use explicit sessions.
+pub(crate) fn wipe_uniform(wipe: &WipeRenderPlan, logical_w: f32, logical_h: f32) -> WipeUniform {
+    thread_local! {
+        static EFFECTS: std::cell::RefCell<WipeEffectState> =
+            const { std::cell::RefCell::new(WipeEffectState { quake: 1 }) };
+    }
+    EFFECTS.with(|effects| {
+        wipe_uniform_for_session(wipe, logical_w, logical_h, &mut effects.borrow_mut())
+    })
+}
+
+pub(crate) fn wipe_uniform_for_session(
+    wipe: &WipeRenderPlan,
+    logical_w: f32,
+    logical_h: f32,
+    effects: &mut WipeEffectState,
+) -> WipeUniform {
+    let values = wipe_options(wipe);
     let progress = wipe.progress.clamp(0.0, 1.0);
-    // These effects use the last uniform vector for per-draw constants.
-    let size = [logical_w.max(1.0), logical_h.max(1.0)];
-    let effect = match wipe.wipe_type {
-        220 | 221 => wipe::raster(wipe.wipe_type, &values, progress),
-        230 | 231 => wipe::mosaic(wipe.wipe_type, &values, progress),
-        240..=243 => wipe::blur(wipe.wipe_type, &values, progress, size),
-        901 => {
-            let t = if values[0] == 0.0 { progress } else { 1.0 - progress };
-            let angle = (3600.0 * values[2] * progress).trunc() * 0.1;
-            let (sin, cos) = angle.to_radians().sin_cos();
-            [cos, sin, values[1] * 0.001 * t * t, 0.0]
-        }
-        _ => values[12..16].try_into().expect("four wipe options"),
-    };
+    let effect = effects
+        .effect(
+            wipe.wipe_type,
+            &values,
+            progress,
+            [logical_w.max(1.0), logical_h.max(1.0)],
+        )
+        .unwrap_or_else(|| values[12..16].try_into().expect("four wipe options"));
     WipeUniform {
         kind_progress: [wipe.wipe_type as f32, progress, logical_w, logical_h],
         option0: values[0..4].try_into().expect("four wipe options"),
         option1: values[4..8].try_into().expect("four wipe options"),
         option2: values[8..12].try_into().expect("four wipe options"),
         option3: effect,
+    }
+}
+
+#[cfg(test)]
+mod wipe_effect_scope_tests {
+    use super::*;
+
+    #[test]
+    fn quake_is_local_to_each_renderer_and_other_effects_do_not_advance_it() {
+        let mut a = WipeEffectState::default();
+        let mut b = WipeEffectState::default();
+        let mut options = [0.0; 16];
+        options[2] = 10.0;
+        options[4] = 12.0;
+        let dimensions = [64.0, 48.0];
+        let first = a.effect(242, &options, 0.25, dimensions).unwrap();
+        // Independent first two observed Windows random integers, reduced
+        // separately by the actual logical width and height.
+        assert_eq!(
+            first,
+            [41.0 / 64.0, 35.0 / 48.0, 0.25 * 12.0 / 64.0, 191.0 / 255.0]
+        );
+        assert!(a.effect(0, &options, 0.25, dimensions).is_none());
+        assert!(a.effect(230, &options, 0.25, dimensions).is_some());
+        assert_eq!(b.effect(242, &options, 0.25, dimensions), Some(first));
+        let later = a.effect(242, &options, 0.25, dimensions).unwrap();
+        assert_ne!(later[..2], first[..2]);
+        assert_eq!(b.effect(242, &options, 0.25, dimensions), Some(later));
     }
 }
 
