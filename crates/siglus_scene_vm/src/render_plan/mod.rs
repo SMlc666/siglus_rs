@@ -6,6 +6,7 @@
 //! every backend draws the same effects the same way.
 
 pub(crate) mod emote;
+mod wipe;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -237,7 +238,16 @@ impl FramePlanner {
                     sprite.tonecurve_sat,
                 ]
             } else {
-                [0.0, if has_wipe_src { 1.0 } else { 0.0 }, blend_code, 0.0]
+                [
+                    if sprite.wipe_fx_mode != 0 {
+                        sprite.wipe_fx_params[3]
+                    } else {
+                        0.0
+                    },
+                    if has_wipe_src { 1.0 } else { 0.0 },
+                    blend_code,
+                    0.0,
+                ]
             };
             let effects8 = [
                 sprite.light_diffuse[0],
@@ -2829,7 +2839,7 @@ pub(crate) fn project_page_wipe_vertex(
     let aspect = (width / height.max(1.0)).max(0.000001);
     let x_scale = y_scale / aspect;
     let near = 1.0;
-    let far = 10000.0;
+    let far = (focal + width.max(height) * 2.0).max(10000.0);
     let clip_z = far / (far - near) * view_z - near * far / (far - near);
     PageWipeVertex {
         clip_position: [world_x * x_scale, position[1] * y_scale, clip_z, view_z],
@@ -2893,7 +2903,7 @@ pub(crate) fn build_page_300_draw(
     ];
     let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
     let fov = (wipe_option(&wipe.option, 1, 450) as f32 / 10.0)
-        .clamp(1.0, 179.0)
+        .clamp(0.1, 179.9)
         .to_radians();
     PageWipeDraw {
         use_current,
@@ -2910,7 +2920,7 @@ pub(crate) fn build_page_301_draws_for_stage(
 ) -> Vec<PageWipeDraw> {
     let reverse = wipe_option(&wipe.option, 0, 0) != 0;
     let fov = (wipe_option(&wipe.option, 1, 450) as f32 / 10.0)
-        .clamp(1.0, 179.0)
+        .clamp(0.1, 179.9)
         .to_radians();
     let half_width = width * 0.5;
     let half_height = height * 0.5;
@@ -2960,20 +2970,31 @@ pub fn build_page_wipe_draws(
     height: f32,
 ) -> Vec<PageWipeDraw> {
     match wipe.wipe_type {
+        // FRONT (current_tex, use_current=true) rotates in during the second half
+        // (is_front=true); NEXT (next_tex, use_current=false) rotates out during
+        // the first half (is_front=false).
         300 => vec![
-            build_page_300_draw(wipe, width, height, false, true),
-            build_page_300_draw(wipe, width, height, true, false),
+            build_page_300_draw(wipe, width, height, true, true),
+            build_page_300_draw(wipe, width, height, false, false),
         ],
         301 => {
+            // Keep (use_current, is_front) paired: NEW=(true,true), OLD=(false,false).
+            // Before progress=0.5, draw NEW underneath OLD's turning half; after 0.5,
+            // draw OLD underneath NEW's turning half.
             let front_stage_first = wipe.progress < 0.5;
-            let first_current = front_stage_first;
-            let mut out = build_page_301_draws_for_stage(wipe, width, height, first_current, true);
+            let mut out = build_page_301_draws_for_stage(
+                wipe,
+                width,
+                height,
+                front_stage_first,
+                front_stage_first,
+            );
             out.extend(build_page_301_draws_for_stage(
                 wipe,
                 width,
                 height,
-                !first_current,
-                false,
+                !front_stage_first,
+                !front_stage_first,
             ));
             out
         }
@@ -2981,27 +3002,135 @@ pub fn build_page_wipe_draws(
     }
 }
 
-/// The wipe compositor's parameters (`WIPE_SHADER`'s uniform) for `wipe`
-/// on a `logical_w` x `logical_h` screen.
-pub(crate) fn wipe_uniform(wipe: &WipeRenderPlan, logical_w: f32, logical_h: f32) -> WipeUniform {
+/// Computes the derived draw constants for full-scene WIPE shaders.
+/// Keep one state per renderer/native session. Only the quake families
+/// advance it; it never touches script RNG or the generated mask seed.
+#[derive(Debug, Clone, Copy)]
+pub struct WipeEffectState {
+    quake: u32,
+}
+
+impl Default for WipeEffectState {
+    fn default() -> Self {
+        Self { quake: 1 }
+    }
+}
+
+impl WipeEffectState {
+    /// Returns four derived shader constants for the parameterized families,
+    /// or None when the compositor consumes only the raw options.
+    /// Evaluate exactly once for each submitted frame, before any renderer
+    /// replay/snapshot that reads the frozen constants.
+    pub fn parameters(
+        &mut self,
+        wipe: &WipeRenderPlan,
+        logical_width: f32,
+        logical_height: f32,
+    ) -> Option<[f32; 4]> {
+        self.effect(
+            wipe.wipe_type,
+            &wipe_options(wipe),
+            wipe.progress.clamp(0.0, 1.0),
+            [logical_width.max(1.0), logical_height.max(1.0)],
+        )
+    }
+
+    fn effect(
+        &mut self,
+        kind: i32,
+        values: &[f32; 16],
+        progress: f32,
+        size: [f32; 2],
+    ) -> Option<[f32; 4]> {
+        Some(match kind {
+            220 | 221 => wipe::raster(kind, values, progress),
+            230 | 231 => wipe::mosaic(kind, values, progress),
+            240..=243 => wipe::blur(kind, values, progress, size, &mut self.quake),
+            901 => {
+                let t = if values[0] == 0.0 {
+                    progress
+                } else {
+                    1.0 - progress
+                };
+                let angle = (3600.0 * values[2] * progress).trunc() * 0.1;
+                let (sin, cos) = angle.to_radians().sin_cos();
+                [cos, sin, values[1] * 0.001 * t * t, 0.0]
+            }
+            _ => return None,
+        })
+    }
+}
+
+fn wipe_options(wipe: &WipeRenderPlan) -> [f32; 16] {
     let mut values = [0.0f32; 16];
     for (dst, src) in values.iter_mut().zip(wipe.option.iter().copied()) {
         *dst = src as f32;
     }
-    // Types 242/243 choose their random explosion center at wipe start.
-    // The seed is stable for the wipe lifetime but changes on the next WIPE.
-    values[15] = wipe.random_seed as f32;
+    values
+}
+
+/// Console paths and standalone shader probes retain their upstream
+/// per-thread behavioral contract. Hosted renderers use explicit sessions.
+pub(crate) fn wipe_uniform(wipe: &WipeRenderPlan, logical_w: f32, logical_h: f32) -> WipeUniform {
+    thread_local! {
+        static EFFECTS: std::cell::RefCell<WipeEffectState> =
+            const { std::cell::RefCell::new(WipeEffectState { quake: 1 }) };
+    }
+    EFFECTS.with(|effects| {
+        wipe_uniform_for_session(wipe, logical_w, logical_h, &mut effects.borrow_mut())
+    })
+}
+
+pub(crate) fn wipe_uniform_for_session(
+    wipe: &WipeRenderPlan,
+    logical_w: f32,
+    logical_h: f32,
+    effects: &mut WipeEffectState,
+) -> WipeUniform {
+    let values = wipe_options(wipe);
+    let progress = wipe.progress.clamp(0.0, 1.0);
+    let effect = effects
+        .effect(
+            wipe.wipe_type,
+            &values,
+            progress,
+            [logical_w.max(1.0), logical_h.max(1.0)],
+        )
+        .unwrap_or_else(|| values[12..16].try_into().expect("four wipe options"));
     WipeUniform {
-        kind_progress: [
-            wipe.wipe_type as f32,
-            wipe.progress.clamp(0.0, 1.0),
-            logical_w,
-            logical_h,
-        ],
+        kind_progress: [wipe.wipe_type as f32, progress, logical_w, logical_h],
         option0: values[0..4].try_into().expect("four wipe options"),
         option1: values[4..8].try_into().expect("four wipe options"),
         option2: values[8..12].try_into().expect("four wipe options"),
-        option3: values[12..16].try_into().expect("four wipe options"),
+        option3: effect,
+    }
+}
+
+#[cfg(test)]
+mod wipe_effect_scope_tests {
+    use super::*;
+
+    #[test]
+    fn quake_is_local_to_each_renderer_and_other_effects_do_not_advance_it() {
+        let mut a = WipeEffectState::default();
+        let mut b = WipeEffectState::default();
+        let mut options = [0.0; 16];
+        options[2] = 10.0;
+        options[4] = 12.0;
+        let dimensions = [64.0, 48.0];
+        let first = a.effect(242, &options, 0.25, dimensions).unwrap();
+        // Independent first two observed Windows random integers, reduced
+        // separately by the actual logical width and height.
+        assert_eq!(
+            first,
+            [41.0 / 64.0, 35.0 / 48.0, 0.25 * 12.0 / 64.0, 191.0 / 255.0]
+        );
+        assert!(a.effect(0, &options, 0.25, dimensions).is_none());
+        assert!(a.effect(230, &options, 0.25, dimensions).is_some());
+        assert_eq!(b.effect(242, &options, 0.25, dimensions), Some(first));
+        let later = a.effect(242, &options, 0.25, dimensions).unwrap();
+        assert_ne!(later[..2], first[..2]);
+        assert_eq!(b.effect(242, &options, 0.25, dimensions), Some(later));
     }
 }
 
@@ -3030,4 +3159,85 @@ pub(crate) fn generated_wipe_mask(
         center_y: 0,
         rgba,
     })
+}
+
+#[cfg(test)]
+mod page_wipe_tests {
+    use super::{build_page_wipe_draws, project_page_wipe_vertex};
+    use crate::layer::WipeRenderPlan;
+
+    fn plan(wipe_type: i32, option: Vec<i32>, progress: f32) -> WipeRenderPlan {
+        WipeRenderPlan {
+            under: Vec::new(),
+            current: Vec::new(),
+            next: Vec::new(),
+            over: Vec::new(),
+            wipe_type,
+            option,
+            progress,
+            mask_image_id: None,
+            random_seed: 0,
+        }
+    }
+
+    fn is_ccw_front_facing(verts: &[super::PageWipeVertex]) -> bool {
+        let ndc = |v: &super::PageWipeVertex| {
+            (v.clip_position[0] / v.clip_position[3], v.clip_position[1] / v.clip_position[3])
+        };
+        let (x0, y0) = ndc(&verts[0]);
+        let (x1, y1) = ndc(&verts[1]);
+        let (x2, y2) = ndc(&verts[2]);
+        // Positive signed area in clip/NDC space is CCW (visible under Face::Back culling).
+        (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) > 0.0
+    }
+
+    #[test]
+    fn page_wipe_300_shows_old_before_midpoint_and_new_after_midpoint() {
+        let early = build_page_wipe_draws(&plan(300, vec![0, 450, 0], 0.2), 1920.0, 1080.0);
+        let early_visible: Vec<bool> = early
+            .iter()
+            .filter(|d| is_ccw_front_facing(&d.vertices))
+            .map(|d| d.use_current)
+            .collect();
+        assert_eq!(early_visible, vec![false], "p=0.2 must show OLD (next_tex)");
+
+        let late = build_page_wipe_draws(&plan(300, vec![0, 450, 0], 0.8), 1920.0, 1080.0);
+        let late_visible: Vec<bool> = late
+            .iter()
+            .filter(|d| is_ccw_front_facing(&d.vertices))
+            .map(|d| d.use_current)
+            .collect();
+        assert_eq!(late_visible, vec![true], "p=0.8 must show NEW (current_tex)");
+    }
+
+    #[test]
+    fn page_wipe_301_keeps_old_and_new_paired_across_midpoint_order_swap() {
+        let before = build_page_wipe_draws(&plan(301, vec![0, 450, 0], 0.25), 1920.0, 1080.0);
+        // Before p=0.5: NEW drawn first (underneath), OLD drawn second (turning half on top).
+        assert!(before[0].use_current && before[1].use_current);
+        assert!(!before[2].use_current && !before[3].use_current);
+        // Right half (idx 3, OLD) is still front-facing during p < 0.5; left half of NEW (idx 0) is back-facing.
+        assert!(!is_ccw_front_facing(&before[0].vertices));
+        assert!(is_ccw_front_facing(&before[3].vertices));
+
+        let after = build_page_wipe_draws(&plan(301, vec![0, 450, 0], 0.75), 1920.0, 1080.0);
+        // After p=0.5: OLD drawn first (underneath), NEW drawn second (turning half on top).
+        assert!(!after[0].use_current && !after[1].use_current);
+        assert!(after[2].use_current && after[3].use_current);
+        // Left half of NEW (idx 2) is now front-facing and turning onto left side; right half of OLD (idx 1) is back-facing.
+        assert!(!is_ccw_front_facing(&after[1].vertices));
+        assert!(is_ccw_front_facing(&after[2].vertices));
+    }
+
+    #[test]
+    fn page_wipe_small_fov_stays_inside_clip_depth_range() {
+        // Op1 = 10 -> 1.0 deg FOV at 1920x1080 has focal > 60,000, previously clipped by far=10000.
+        let fov = 1.0_f32.to_radians();
+        let v = project_page_wipe_vertex([960.0, 540.0, 0.0], [1.0, 0.0], 0.5, 1920.0, 1080.0, fov);
+        let ndc_z = v.clip_position[2] / v.clip_position[3];
+        assert!(
+            (0.0..=1.0).contains(&ndc_z),
+            "small-FOV vertex must not be clipped by far plane, ndc_z={ndc_z}"
+        );
+    }
 }

@@ -184,6 +184,7 @@ pub struct Renderer {
     wipe_a: RenderTargetTexture,
     wipe_b: RenderTargetTexture,
     wipe_mask_cache: Option<(WipeMaskCacheKey, GpuTexture)>,
+    wipe_effects: WipeEffectState,
     shadow_map: RenderTargetTexture,
     shadow_depth: DepthTexture,
     /// The scene/wipe targets and `depth` have the logical size (they are
@@ -1079,6 +1080,7 @@ impl Renderer {
             wipe_a,
             wipe_b,
             wipe_mask_cache: None,
+            wipe_effects: WipeEffectState::default(),
             shadow_map,
             shadow_depth,
             offscreen_ready: false,
@@ -1543,16 +1545,24 @@ impl Renderer {
         frame: &RenderFrame,
     ) -> Result<BackdropTarget> {
         self.ensure_offscreen_targets();
+        let scene = BackdropTarget::SceneA;
+        let black = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         if let Some(wipe) = frame.wipe.as_ref() {
-            let current = self.render_sprite_list_to_scene_pair(images, &wipe.current, None)?;
+            // Moving layers must not cover a stationary background with black.
+            let clear = if wipe.under.is_empty() {
+                black
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            };
+            let current = self.render_sprite_list_to_scene_pair(images, &wipe.current, scene, clear)?;
             self.copy_internal_target(backdrop_to_internal(current), InternalColorTarget::WipeA);
-            let next = self.render_sprite_list_to_scene_pair(images, &wipe.next, None)?;
+            let next = self.render_sprite_list_to_scene_pair(images, &wipe.next, scene, clear)?;
             self.copy_internal_target(backdrop_to_internal(next), InternalColorTarget::WipeB);
-            let under = self.render_sprite_list_to_scene_pair(images, &wipe.under, None)?;
+            let under = self.render_sprite_list_to_scene_pair(images, &wipe.under, scene, black)?;
             let composed = self.render_wipe_composite(images, wipe, under)?;
-            self.render_sprite_list_to_scene_pair(images, &wipe.over, Some(composed))
+            self.render_sprite_list_to_scene_pair(images, &wipe.over, composed, wgpu::LoadOp::Load)
         } else {
-            self.render_sprite_list_to_scene_pair(images, &frame.sprites, None)
+            self.render_sprite_list_to_scene_pair(images, &frame.sprites, scene, black)
         }
     }
 
@@ -1560,7 +1570,8 @@ impl Renderer {
         &mut self,
         images: &ImageManager,
         sprites: &[RenderSprite],
-        initial: Option<BackdropTarget>,
+        mut current: BackdropTarget,
+        initial_color_load: wgpu::LoadOp<wgpu::Color>,
     ) -> Result<BackdropTarget> {
         let blit_range = self.prepare_draws(images, sprites, false)?;
         let draw_count = self.plan.draws.len();
@@ -1603,12 +1614,6 @@ impl Renderer {
             }
         }
 
-        let mut current = initial.unwrap_or(BackdropTarget::SceneA);
-        let initial_color_load = if initial.is_some() {
-            wgpu::LoadOp::Load
-        } else {
-            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-        };
         self.render_command_slice(
             &mut encoder,
             ColorTarget::Internal(backdrop_to_internal(current)),
@@ -1746,10 +1751,11 @@ impl Renderer {
             self.ensure_generated_wipe_mask(wipe)?;
         }
 
-        let uniform = wipe_uniform(
+        let uniform = wipe_uniform_for_session(
             wipe,
             self.logical_width.max(1.0),
             self.logical_height.max(1.0),
+            &mut self.wipe_effects,
         );
         let uniform_buffer = self
             .device
@@ -3990,6 +3996,504 @@ mod depth_state_tests {
     #[test]
     fn tona3_ccw_cull_uses_clockwise_front_faces() {
         assert!(matches!(d3d_front_face(), wgpu::FrontFace::Cw));
+    }
+}
+
+#[cfg(test)]
+mod explosion_blur_wipe_tests {
+    use super::create_wipe_pipeline;
+    use crate::layer::WipeRenderPlan;
+    use crate::render_plan::wipe_uniform;
+    use wgpu::util::DeviceExt;
+
+    fn render_wipe_64(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        pipeline: &wgpu::RenderPipeline,
+        current_rgba: &[u8],
+        next_rgba: &[u8],
+        wipe: &WipeRenderPlan,
+    ) -> Vec<u8> {
+        let size = wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        };
+        let make_tex = |label: &str, data: &[u8]| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(64 * 4),
+                    rows_per_image: Some(64),
+                },
+                size,
+            );
+            tex
+        };
+
+        let transparent = vec![0u8; 64 * 64 * 4];
+        let under_tex = make_tex("test-under", &transparent);
+        let current_tex = make_tex("test-current", current_rgba);
+        let next_tex = make_tex("test-next", next_rgba);
+        let mask_tex = make_tex("test-mask", &transparent);
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("test-wipe-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let uniform = wipe_uniform(wipe, 1920.0, 1080.0);
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test-wipe-uniform"),
+            contents: bytemuck::bytes_of(&uniform),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        let under_view = under_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let current_view = current_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let next_view = next_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mask_view = mask_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test-wipe-bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&under_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&current_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&next_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&mask_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-wipe-out"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-wipe-readback"),
+            size: (64 * 64 * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-wipe-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("test-wipe-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(64 * 4),
+                    rows_per_image: Some(64),
+                },
+            },
+            size,
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().expect("map callback").expect("map succeeded");
+        let bytes = slice
+            .get_mapped_range()
+            .expect("mapped readback buffer")
+            .to_vec();
+        readback.unmap();
+        bytes
+    }
+
+    #[test]
+    fn explosion_blur_wipes_240_and_241_respect_texel_scale_opacity_and_endpoints() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let (layout, pipeline) = create_wipe_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
+
+        // Build synthetic 64x64 OLD (next_tex) and NEW (current_tex) scenes:
+        // - OLD: Red surround, Green center box [24..40), Blue bottom-right corner [48..64).
+        // - NEW: Dark gray (40,40,40) surround, Cyan (0,255,255) center box [24..40).
+        let mut next_rgba = vec![0u8; 64 * 64 * 4];
+        let mut current_rgba = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let idx = (y * 64 + x) * 4;
+                let in_center = (24..40).contains(&x) && (24..40).contains(&y);
+                let in_br = x >= 48 && y >= 48;
+                let old_px = if in_center {
+                    [0, 255, 0, 255]
+                } else if in_br {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 0, 0, 255]
+                };
+                let new_px = if in_center {
+                    [0, 255, 255, 255]
+                } else {
+                    [40, 40, 40, 255]
+                };
+                next_rgba[idx..idx + 4].copy_from_slice(&old_px);
+                current_rgba[idx..idx + 4].copy_from_slice(&new_px);
+            }
+        }
+
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * 64 + x) * 4;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+
+        let make_plan = |wipe_type: i32, option: Vec<i32>, progress: f32| WipeRenderPlan {
+            under: Vec::new(),
+            current: Vec::new(),
+            next: Vec::new(),
+            over: Vec::new(),
+            wipe_type,
+            option,
+            progress,
+            mask_image_id: None,
+            random_seed: 1,
+        };
+
+        // Type 241: single explosion blur (OLD blurred out over NEW), matching anemoi:
+        // center=(960,540), alpha_type=0 (1->0), power_type=10 (0->1), coeff=200, stage=0 (OLD).
+        let opt_241 = vec![960, 540, 0, 0, 10, 0, 200, 0];
+        let out_241_start = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &current_rgba,
+            &next_rgba,
+            &make_plan(241, opt_241.clone(), 0.0),
+        );
+        assert_eq!(px(&out_241_start, 8, 8), [255, 0, 0, 255]);
+
+        let out_241_end = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &current_rgba,
+            &next_rgba,
+            &make_plan(241, opt_241.clone(), 1.0),
+        );
+        assert_eq!(px(&out_241_end, 8, 8), [40, 40, 40, 255]);
+
+        let out_241_mid = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &current_rgba,
+            &next_rgba,
+            &make_plan(241, opt_241, 0.5),
+        );
+        let mid_tl = px(&out_241_mid, 8, 8);
+        // At p=0.5, tr=0.5 over NEW (40,40,40): must NOT overshoot to opposite Blue corner.
+        assert!(
+            mid_tl[0] > 120,
+            "expected red-dominant OLD blur, got {mid_tl:?}"
+        );
+        assert!(
+            mid_tl[2] <= 25,
+            "unexpected blue corner clamp overshoot at (8,8): {mid_tl:?}"
+        );
+
+        // Type 240: cross explosion blur (both OLD and NEW blurred), matching anemoi:
+        // center=(960,540), alpha_type=0 (1->0), power_type=5 (0->1->0), coeff=50.
+        let opt_240 = vec![960, 540, 0, 0, 5, 0, 50, 0];
+        let out_240_start = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &current_rgba,
+            &next_rgba,
+            &make_plan(240, opt_240.clone(), 0.0),
+        );
+        assert_eq!(px(&out_240_start, 8, 8), [255, 0, 0, 255]);
+
+        let out_240_end = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &current_rgba,
+            &next_rgba,
+            &make_plan(240, opt_240.clone(), 1.0),
+        );
+        assert_eq!(px(&out_240_end, 8, 8), [40, 40, 40, 255]);
+
+        let out_240_mid = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &current_rgba,
+            &next_rgba,
+            &make_plan(240, opt_240, 0.5),
+        );
+        // Pixel (23,23) is 1 texel outside the [24..40) center box; at coeff=50,
+        // taps 6 and 8 (weights 0.14 + 0.06 = 0.20) pull into [24..40) on BOTH
+        // OLD (Green) and NEW (Cyan -> Blue rises well above unblurred 20).
+        let mid_near = px(&out_240_mid, 23, 23);
+        assert!(
+            mid_near[1] > 50 && mid_near[2] > 35,
+            "expected cross blur of both OLD and NEW at (23,23), got {mid_near:?}"
+        );
+        // Far corner (8,8) must still stay well inside the top-left quadrant (no Blue overshoot).
+        let mid_far = px(&out_240_mid, 8, 8);
+        assert!(mid_far[0] > 120 && mid_far[2] <= 25, "got {mid_far:?}");
+
+        // Negative blur coefficient (valid per Siglus manual) must blur outward instead of
+        // clamping to 0: at (25,25) inside the center box, outward taps pull Red from OLD.
+        let opt_241_neg = vec![960, 540, 0, 0, 10, 0, -200, 0];
+        let out_241_neg = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &current_rgba,
+            &next_rgba,
+            &make_plan(241, opt_241_neg, 0.5),
+        );
+        let neg_inside = px(&out_241_neg, 25, 25);
+        assert!(
+            neg_inside[0] > 30,
+            "expected outward blur into red surround with negative coeff, got {neg_inside:?}"
+        );
+
+        // Ensure sprite.wgsl also validates cleanly after wipe helper updates.
+        let _sprite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test-sprite-shader"),
+            source: wgpu::ShaderSource::Wgsl(super::SHADER.into()),
+        });
+
+        // Solid OLD (Red) vs NEW (Green) scenes for directional / composition checks.
+        let mut solid_old = vec![0u8; 64 * 64 * 4];
+        let mut solid_new = vec![0u8; 64 * 64 * 4];
+        let mut white_mask = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let idx = (y * 64 + x) * 4;
+                solid_old[idx..idx + 4].copy_from_slice(&[240, 0, 0, 255]);
+                solid_new[idx..idx + 4].copy_from_slice(&[0, 220, 0, 255]);
+                white_mask[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+
+        // Type 200 (slide in from top, Op1=2 expand NEW, Op2=2 shrink OLD):
+        // top half must be NEW (Green), bottom half must be OLD (Red) with no black gap.
+        let out_200 = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(200, vec![0, 2, 2], 0.5),
+        );
+        assert_eq!(px(&out_200, 32, 16), [0, 220, 0, 255]);
+        assert_eq!(px(&out_200, 32, 48), [240, 0, 0, 255]);
+
+        // Type 210 (NEW expands from center over OLD): center=NEW, corner=OLD.
+        let out_210 = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(210, vec![0, 0], 0.5),
+        );
+        assert_eq!(px(&out_210, 32, 32), [0, 220, 0, 255]);
+        assert_eq!(px(&out_210, 4, 4), [240, 0, 0, 255]);
+
+        // Type 211 (OLD shrinks toward center over NEW): center=OLD, corner=NEW.
+        let out_211 = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(211, vec![0, 0], 0.5),
+        );
+        assert_eq!(px(&out_211, 32, 32), [240, 0, 0, 255]);
+        assert_eq!(px(&out_211, 4, 4), [0, 220, 0, 255]);
+
+        // Type 212 (OLD zooms in for p < 0.5, NEW zooms out for p >= 0.5).
+        let out_212_first = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(212, vec![5], 0.49),
+        );
+        assert_eq!(px(&out_212_first, 32, 32), [240, 0, 0, 255]);
+        let out_212_second = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(212, vec![5], 0.51),
+        );
+        assert_eq!(px(&out_212_second, 32, 32), [0, 220, 0, 255]);
+
+        // Type 231 (single mosaic): Op1=0 fades pixelated OLD out over NEW.
+        let out_231_in = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(231, vec![0, 0], 0.5),
+        );
+        let mid_231 = px(&out_231_in, 32, 32);
+        assert!(
+            mid_231[0] > 100 && mid_231[1] > 90 && mid_231[3] == 255,
+            "type 231 must blend NEW over OLD (not black), got {mid_231:?}"
+        );
+
+        // Type 221 (single raster, Op0=0 vertical slice -> horizontal x shift):
+        // With a left/right split texture (left=Blue, right=Yellow), vertical slices must
+        // shift horizontally across the vertical seam, changing x=32 while preserving full y bands.
+        let mut split_new = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let idx = (y * 64 + x) * 4;
+                let c = if x < 32 {
+                    [0, 0, 240, 255]
+                } else {
+                    [240, 240, 0, 255]
+                };
+                split_new[idx..idx + 4].copy_from_slice(&c);
+            }
+        }
+        let out_221 = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &split_new,
+            &solid_old,
+            &make_plan(221, vec![0, 8, 4, 2, 0], 0.5),
+        );
+        // Orthogonal horizontal displacement must produce differing colors down the seam column x=31.
+        let seam_colors: std::collections::HashSet<[u8; 4]> =
+            (0..64).map(|y| px(&out_221, 31, y)).collect();
+        assert!(
+            seam_colors.len() > 1,
+            "vertical raster must displace horizontally across the vertical seam"
+        );
     }
 }
 
