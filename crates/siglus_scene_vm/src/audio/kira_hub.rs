@@ -104,6 +104,11 @@ impl<E: Send + 'static> RetiredStreams<E> {
         self.handles
             .retain(|handle| handle.state() != kira::sound::PlaybackState::Stopped);
     }
+
+    pub(crate) fn has_pending_work(&mut self) -> bool {
+        self.reap();
+        !self.handles.is_empty()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
