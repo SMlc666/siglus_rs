@@ -18,6 +18,7 @@ use kira::tween::Tween;
 use siglus_assets::gameexe::{GameexeConfig, GameexeDecodeOptions, decode_gameexe_dat_bytes};
 
 use super::bgm::{BgmPlaybackFormat, decode_bgm_to_playback_bytes};
+use super::kira_hub::{RetiredHandles, immediate_tween, playback_has_mixer_work};
 use super::{AudioHub, TrackKind};
 
 const TNM_BGM_START_POS_INI: i64 = -1;
@@ -418,7 +419,7 @@ pub struct BgmEngine {
     current_name: Option<String>,
     current_player_id: Option<usize>,
     players: Vec<BgmPlayerSlot>,
-    retired: Vec<(BgmSoundHandle, Instant)>,
+    retired: RetiredHandles<BgmSoundHandle>,
     delay_deadline: Option<Instant>,
     delayed_fade_in_ms: i64,
     loop_flag: bool,
@@ -442,18 +443,12 @@ impl Drop for BgmEngine {
     fn drop(&mut self) {
         // Native streaming decoders can outlive their handles. Stop them while
         // CommandContext still owns the AudioHub that receives stop commands.
-        let immediate = Tween {
-            duration: Duration::ZERO,
-            ..Tween::default()
-        };
         for slot in &mut self.players {
             if let Some(handle) = slot.handle.as_mut() {
-                handle.stop(immediate);
+                handle.stop(immediate_tween());
             }
         }
-        for (handle, _) in &mut self.retired {
-            handle.stop(immediate);
-        }
+        // Shared retained handles also stop immediately at owner teardown.
     }
 }
 
@@ -469,7 +464,7 @@ impl BgmEngine {
             players: (0..TNM_BGM_PLAYER_CNT)
                 .map(|_| BgmPlayerSlot::default())
                 .collect(),
-            retired: Vec::new(),
+            retired: RetiredHandles::default(),
             delay_deadline: None,
             delayed_fade_in_ms: 0,
             loop_flag: false,
@@ -551,7 +546,9 @@ impl BgmEngine {
         let amp = self.total_gain_amplitude();
         let tween = tween_ms(fade_ms);
         for slot in &mut self.players {
-            if let Some(h) = &mut slot.handle {
+            if !slot.ready_only
+                && let Some(h) = &mut slot.handle
+            {
                 h.set_volume(Volume::Amplitude(amp), tween);
             }
         }
@@ -588,6 +585,27 @@ impl BgmEngine {
         self.current_slot()
             .map(|slot| slot.check_state())
             .unwrap_or(TNM_PLAYER_STATE_FREE)
+    }
+
+    /// Actual host mixer work is independent of the script player state.
+    /// Prepared/paused tracks may need one pending command processed; an
+    /// established paused track consumes no further PCM until resume.
+    pub fn has_audio_work(&mut self) -> bool {
+        let retired = self.retired.has_pending_work();
+        let current = self.players.iter().any(|slot| {
+            slot.handle.as_ref().is_some_and(|handle| {
+                // A script Pause deadline may still be pending after
+                // the actual mixer has completed its taper. That paused
+                // voice needs no PCM; queued STOP/RESUME are different.
+                let command_pending = match slot.pending.map(|pending| pending.kind) {
+                    Some(PendingBgmActionKind::Pause) => false,
+                    Some(PendingBgmActionKind::Stop) => true,
+                    None => slot.paused_at.is_none(),
+                };
+                playback_has_mixer_work(handle.state(), command_pending)
+            })
+        });
+        current || retired
     }
 
     pub fn is_playing(&self) -> bool {
@@ -736,6 +754,10 @@ impl BgmEngine {
         }
 
         let slot = &mut self.players[slot_id];
+        if let Some(mut previous) = slot.handle.take() {
+            previous.stop(Tween::default());
+            self.retired.hold(previous);
+        }
         slot.reset_all();
         slot.source_bytes = (decoded.stream_path.is_none()).then(|| decoded.bytes.into());
         slot.source_path = decoded.stream_path;
@@ -795,7 +817,7 @@ impl BgmEngine {
 
         let data = slot.playback_data(
             effective_start,
-            amp,
+            if start_paused { 0.0 } else { amp },
             if start_paused { 0 } else { fade_in_ms },
         )?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -804,7 +826,7 @@ impl BgmEngine {
         let mut handle = audio.play_static(TrackKind::Bgm, data)?;
 
         if start_paused {
-            handle.pause(Tween::default());
+            handle.pause(immediate_tween());
         }
 
         slot.handle = Some(handle);
@@ -834,15 +856,12 @@ impl BgmEngine {
         };
         let slot = &mut self.players[cur_id];
         if let Some(mut h) = slot.handle.take() {
-            if fade_out_ms > 0 {
-                h.stop(tween_ms(fade_out_ms));
-                self.retired.push((
-                    h,
-                    Instant::now() + Duration::from_millis(fade_out_ms as u64),
-                ));
+            h.stop(if fade_out_ms > 0 {
+                tween_ms(fade_out_ms)
             } else {
-                h.stop(Tween::default());
-            }
+                Tween::default()
+            });
+            self.retired.hold(h);
         }
         slot.clear_runtime_only();
     }
@@ -937,7 +956,6 @@ impl BgmEngine {
     pub fn pause_fade(&mut self, _audio: &mut AudioHub, fade_ms: i64) -> Result<()> {
         self.delay_deadline = None;
         self.pause_flag = true;
-        let amp = self.total_gain_amplitude();
         let Some(slot) = self.current_slot_mut() else {
             return Ok(());
         };
@@ -946,8 +964,7 @@ impl BgmEngine {
         }
         if fade_ms > 0 {
             if let Some(h) = &mut slot.handle {
-                h.set_volume(Volume::Amplitude(amp), Tween::default());
-                h.set_volume(Volume::Amplitude(0.0), tween_ms(fade_ms));
+                h.pause(tween_ms(fade_ms));
             }
             slot.fade_outing = true;
             slot.pending = Some(PendingBgmAction {
@@ -1052,6 +1069,7 @@ impl BgmEngine {
 
     fn stop_current_internal(&mut self, fade_out_ms: i64) -> Result<()> {
         self.delay_deadline = None;
+        let mut retiring = None;
         if let Some(slot) = self.current_slot_mut() {
             if slot.handle.is_none() {
                 slot.clear_runtime_only();
@@ -1067,9 +1085,13 @@ impl BgmEngine {
             } else {
                 if let Some(mut h) = slot.handle.take() {
                     h.stop(Tween::default());
+                    retiring = Some(h);
                 }
                 slot.clear_runtime_only();
             }
+        }
+        if let Some(handle) = retiring {
+            self.retired.hold(handle);
         }
         self.current_name = None;
         self.loop_flag = false;
@@ -1083,14 +1105,7 @@ impl BgmEngine {
 
     pub fn tick(&mut self, audio: &mut AudioHub) -> Result<()> {
         let now = Instant::now();
-        self.retired.retain_mut(|(h, deadline)| {
-            if now >= *deadline {
-                h.stop(Tween::default());
-                false
-            } else {
-                true
-            }
-        });
+        self.retired.reap();
 
         if let Some(deadline) = self.delay_deadline
             && now >= deadline
@@ -1121,15 +1136,16 @@ impl BgmEngine {
             slot.pending = None;
             match pending.kind {
                 PendingBgmActionKind::Stop => {
-                    if let Some(mut h) = slot.handle.take() {
-                        h.stop(Tween::default());
+                    // Script deadline completes the logical STOP; the same
+                    // previously queued mixer fade still owns its tail.
+                    if let Some(h) = slot.handle.take() {
+                        self.retired.hold(h);
                     }
                     slot.clear_runtime_only();
                 }
                 PendingBgmActionKind::Pause => {
-                    if let Some(h) = &mut slot.handle {
-                        h.pause(Tween::default());
-                    }
+                    // The ordinary mixer pause was already queued with its
+                    // actual fade. Preserve this independent script deadline.
                     slot.paused_at = Some(now);
                     slot.fade_outing = false;
                 }
@@ -1161,6 +1177,7 @@ impl BgmEngine {
             let slot = &mut self.players[cur_id];
             if let Some(mut h) = slot.handle.take() {
                 h.stop(Tween::default());
+                self.retired.hold(h);
             }
             slot.clear_runtime_only();
         }
@@ -1293,7 +1310,7 @@ mod streaming_tests {
 
     #[test]
     fn streaming_bgm_preserves_ready_pause_resume_and_retire_lifecycle() {
-        let mut audio = AudioHub::new();
+        let mut audio = AudioHub::with_output(true);
         let mut bgm = BgmEngine::new(std::env::temp_dir());
         bgm.players[0] = BgmPlayerSlot {
             source_bytes: Some(wav_source()),
@@ -1319,11 +1336,19 @@ mod streaming_tests {
         assert_eq!(bgm.check_state(), TNM_PLAYER_STATE_PAUSE);
         bgm.resume_script(&mut audio, 0, 0).unwrap();
         bgm.handoff_current_to_retired(20);
-        assert_eq!(bgm.retired.len(), 1);
+        assert!(bgm.retired.has_pending_work());
         assert_eq!(bgm.check_state(), TNM_PLAYER_STATE_FREE);
-        bgm.retired[0].1 = Instant::now();
+        let output = audio.pull_output();
+        let mut frames = [0.0; 2048];
+        for _ in 0..20 {
+            if !bgm.retired.has_pending_work() {
+                break;
+            }
+            assert_eq!(output.pull_f32(&mut frames, 2), 1024);
+            std::thread::sleep(Duration::from_millis(2));
+        }
         bgm.tick(&mut audio).unwrap();
-        assert!(bgm.retired.is_empty());
+        assert!(!bgm.retired.has_pending_work());
         bgm.start_slot(&mut audio, 0, 0).unwrap();
         bgm.stop().unwrap();
         assert_eq!(bgm.check_state(), TNM_PLAYER_STATE_FREE);
