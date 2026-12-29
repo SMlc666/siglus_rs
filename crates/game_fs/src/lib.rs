@@ -11,6 +11,9 @@
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 
+mod detached;
+pub use detached::{DetachedReadCursor, DetachedReadSource};
+
 /// A readable, seekable file.
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
@@ -79,6 +82,12 @@ pub trait GameFsProvider: Send + Sync {
 
     fn file_len(&self, path: &Path) -> io::Result<u64>;
     fn open(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>>;
+    /// Optional owner-opened capability: a seekable regular resource that
+    /// remains readable after the scoped provider and its callbacks are gone.
+    /// Providers that cannot transfer native ownership must refuse.
+    fn open_detached_read(&self, _path: &Path) -> io::Result<Box<dyn ReadSeek + Send>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
 }
 
@@ -156,6 +165,15 @@ pub fn with_provider<R>(provider: std::sync::Arc<dyn GameFsProvider>, f: impl Fn
 /// default or another thread's provider.
 pub fn scoped_provider_active() -> bool {
     SCOPED_PROVIDER.with(|slot| slot.borrow().is_some())
+}
+
+/// Acquire a detached resource exclusively from the active scoped provider.
+/// No global provider, path-based fallback, or full-resource read is allowed.
+pub fn open_detached_read(path: &Path) -> io::Result<DetachedReadSource> {
+    let provider = SCOPED_PROVIDER
+        .with(|slot| slot.borrow().clone())
+        .ok_or(io::ErrorKind::Unsupported)?;
+    DetachedReadSource::new(provider.open_detached_read(path)?)
 }
 
 fn cached_dir_entry(

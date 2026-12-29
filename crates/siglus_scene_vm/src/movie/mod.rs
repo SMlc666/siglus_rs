@@ -1,3 +1,6 @@
+mod mpeg_source;
+use mpeg_source::{MpegReader, MpegSource};
+
 use crate::platform_time::Duration;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
@@ -214,6 +217,7 @@ struct Mpeg2DecodedFrame {
 }
 
 struct Mpeg2StreamState {
+    source: MpegSource,
     rx: Receiver<Result<Mpeg2StreamEvent, String>>,
     frames: VecDeque<Mpeg2DecodedFrame>,
     width: Option<u32>,
@@ -376,6 +380,7 @@ pub struct MovieManager {
     project_dir: PathBuf,
     current_append_dir: String,
     current: Option<MovieInfo>,
+    current_mpeg_source: Option<MpegSource>,
     cache: HashMap<PathBuf, MovieAsset>,
     preview_cache: HashMap<PathBuf, Arc<RgbaImage>>,
     decode_tasks: HashMap<PathBuf, Receiver<Result<MovieAsset, String>>>,
@@ -567,6 +572,7 @@ impl MovieManager {
             project_dir,
             current_append_dir: String::new(),
             current: None,
+            current_mpeg_source: None,
             cache: HashMap::new(),
             preview_cache: HashMap::new(),
             decode_tasks: HashMap::new(),
@@ -612,6 +618,14 @@ impl MovieManager {
 
     pub fn stop(&mut self) {
         self.current = None;
+        // Scoped probes describe a particular transferred file, not a path.
+        // Retain desktop replay metadata, never old hosted descriptors or PCM.
+        if self.current_mpeg_source.is_some()
+            || self.mpeg2_streams.values().any(|state| state.source.is_scoped())
+        {
+            self.mpeg2_audio_cache.clear();
+        }
+        self.current_mpeg_source = None;
         self.mpeg2_streams.clear();
         self.mpeg2_audio_tasks.clear();
         self.wmv_streams.clear();
@@ -659,6 +673,7 @@ impl MovieManager {
             audio_duration_ms: None,
         };
         self.current = Some(info.clone());
+        self.current_mpeg_source = None;
         Ok(info)
     }
 
@@ -670,6 +685,7 @@ impl MovieManager {
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        let mut mpeg_source = None;
         let info = if ext == "omv" {
             let header = read_omv_header_for_path(&path)
                 .with_context(|| format!("open OMV: {}", path.display()))?;
@@ -692,8 +708,11 @@ impl MovieManager {
         } else if is_wmv_extension(&ext) {
             probe_wmv_movie_info(&path)?
         } else {
-            let prefix = read_file_prefix(&path, MPEG2_HEADER_PROBE_BYTES)
+            let source = MpegSource::acquire(&path)?;
+            let prefix = source
+                .prefix(MPEG2_HEADER_PROBE_BYTES)
                 .with_context(|| format!("read movie header: {}", path.display()))?;
+            if source.is_scoped() { mpeg_source = Some(source); }
 
             let mut width = None;
             let mut height = None;
@@ -718,6 +737,7 @@ impl MovieManager {
         };
 
         self.current = Some(info.clone());
+        self.current_mpeg_source = mpeg_source;
         Ok(info)
     }
 
@@ -854,7 +874,7 @@ impl MovieManager {
     fn resolve_mov_path_cached(&mut self, file_name: &str) -> Result<PathBuf> {
         let key = (self.current_append_dir.clone(), file_name.to_string());
         if let Some(path) = self.path_cache.get(&key) {
-            if !is_omv_path(path) {
+            if !is_omv_path(path) && !is_mpeg_path(path) {
                 require_native_movie_io()?;
             }
             return Ok(path.clone());
@@ -931,9 +951,21 @@ impl MovieManager {
         path: PathBuf,
         timer_ms: u64,
     ) -> Result<Option<MovieStreamFrame>> {
-        let (audio, audio_ready) = self.poll_mpeg2_audio_for_path(path.as_path());
+        let source = if let Some(state) = self.mpeg2_streams.get(&path) {
+            state.source.clone()
+        } else if let Some(source) = self.current_mpeg_source.as_ref().filter(|source| source.path() == path) {
+            source.clone()
+        } else {
+            MpegSource::acquire(&path)?
+        };
+        if source.is_scoped() && !self.mpeg2_streams.contains_key(&path) {
+            // New playback admission, including a new owner-selected patch.
+            self.mpeg2_audio_cache.remove(&path);
+            self.mpeg2_audio_tasks.remove(&path);
+        }
+        let (audio, audio_ready) = self.poll_mpeg2_audio_for_source(&path, &source);
         if !self.mpeg2_streams.contains_key(&path) {
-            let state = spawn_mpeg2_stream_state(path.clone(), audio.clone(), timer_ms)?;
+            let state = spawn_mpeg2_stream_state(source.clone(), audio.clone(), timer_ms)?;
             self.mpeg2_streams.insert(path.clone(), state);
         } else if audio_ready && let Some(state) = self.mpeg2_streams.get_mut(&path) {
             state.audio = audio.clone();
@@ -952,7 +984,7 @@ impl MovieManager {
             .is_some_and(|state| mpeg_stream_needs_restart(state, timer_ms));
         if restart_stream {
             self.mpeg2_streams.remove(&path);
-            let state = spawn_mpeg2_stream_state(path.clone(), audio.clone(), timer_ms)?;
+            let state = spawn_mpeg2_stream_state(source.clone(), audio.clone(), timer_ms)?;
             self.mpeg2_streams.insert(path.clone(), state);
         }
 
@@ -1021,7 +1053,7 @@ impl MovieManager {
         }))
     }
 
-    fn poll_mpeg2_audio_for_path(&mut self, path: &Path) -> (Option<MovieAudio>, bool) {
+    fn poll_mpeg2_audio_for_source(&mut self, path: &Path, source: &MpegSource) -> (Option<MovieAudio>, bool) {
         if let Some(audio) = self.mpeg2_audio_cache.get(path) {
             return (audio.clone(), true);
         }
@@ -1044,10 +1076,10 @@ impl MovieManager {
             let (tx, rx) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             let worker_cancel = cancel.clone();
-            let worker_path = path.to_path_buf();
+            let worker_source = source.clone();
             thread::spawn(move || {
                 lower_worker_thread_priority();
-                let result = decode_mpeg2_audio_for_path(&worker_path, worker_cancel.as_ref())
+                let result = decode_mpeg2_audio_for_source(&worker_source, worker_cancel.as_ref())
                     .map_err(|err| format!("{:#}", err));
                 let _ = tx.send(result);
             });
@@ -1437,7 +1469,7 @@ impl MovieManager {
     }
 
     fn ensure_preview_frame_for_path(&mut self, path: PathBuf) -> Result<Arc<RgbaImage>> {
-        if !is_omv_path(&path) {
+        if !is_omv_path(&path) && !is_mpeg_path(&path) {
             require_native_movie_io()?;
         }
         if let Some(frame) = self.preview_cache.get(&path) {
@@ -1453,7 +1485,7 @@ impl MovieManager {
         } else if is_wmv_extension(&ext) {
             decode_wmv_preview_frame(&path)?
         } else {
-            decode_mpeg2_preview_frame(&path)?
+            decode_mpeg2_preview_frame(&MpegSource::acquire(&path)?)?
         };
         self.preview_cache.insert(path, frame.clone());
         Ok(frame)
@@ -1620,6 +1652,10 @@ fn is_omv_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("omv"))
 }
 
+fn is_mpeg_path(path: &Path) -> bool {
+    path.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("mpg"))
+}
+
 fn resolve_mov_path(
     project_dir: &Path,
     current_append_dir: &str,
@@ -1627,7 +1663,7 @@ fn resolve_mov_path(
 ) -> Result<PathBuf> {
     let (path, _ty) =
         crate::resource::find_mov_path_with_append_dir(project_dir, current_append_dir, file_name)?;
-    if !is_omv_path(&path) {
+    if !is_omv_path(&path) && !is_mpeg_path(&path) {
         require_native_movie_io()?;
     }
     Ok(path)
@@ -1635,26 +1671,6 @@ fn resolve_mov_path(
 
 fn decode_frames_if_enabled(_path: &Path) -> Result<Option<usize>> {
     Ok(None)
-}
-
-fn read_file_prefix(path: &Path, max_len: usize) -> Result<Vec<u8>> {
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    {
-        let mut out = read_movie_bytes(path)?;
-        out.truncate(max_len.min(out.len()));
-        return Ok(out);
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    {
-        let mut file =
-            fs::File::open(path).with_context(|| format!("open file: {}", path.display()))?;
-        let mut out = vec![0u8; max_len.max(1)];
-        let n = file
-            .read(&mut out)
-            .with_context(|| format!("read file prefix: {}", path.display()))?;
-        out.truncate(n);
-        Ok(out)
-    }
 }
 
 fn frame_index_for_timer(timer_ms: u64, fps: f32, frame_count: usize) -> usize {
@@ -1690,11 +1706,11 @@ fn mpeg_stream_needs_restart(state: &Mpeg2StreamState, timer_ms: u64) -> bool {
 }
 
 fn spawn_mpeg2_stream_state(
-    path: PathBuf,
+    source: MpegSource,
     audio: Option<MovieAudio>,
     target_ms: u64,
 ) -> Result<Mpeg2StreamState> {
-    let prefix = read_file_prefix(&path, MPEG2_HEADER_PROBE_BYTES)?;
+    let prefix = source.prefix(MPEG2_HEADER_PROBE_BYTES)?;
     let mut width = None;
     let mut height = None;
     let mut fps = None;
@@ -1709,7 +1725,7 @@ fn spawn_mpeg2_stream_state(
         .and_then(|track| track.mpeg_stream.as_ref())
         .and_then(|stream| stream.first_video_pts_90k)
         .or_else(|| probe_first_video_pts_90k(&prefix));
-    let start_offset = estimate_mpeg_video_seek_offset(&path, target_ms, audio.as_ref())?;
+    let start_offset = estimate_mpeg_video_seek_offset(&source, target_ms, audio.as_ref())?;
     let requested_frame_idx = fps
         .filter(|value| *value > 0.0)
         .map(|value| ((target_ms as f64) * value as f64 / 1000.0).floor() as usize)
@@ -1722,11 +1738,11 @@ fn spawn_mpeg2_stream_state(
         requested_frame_idx.saturating_add(MPEG2_STREAM_DECODE_LEAD_FRAMES),
     ));
     let worker_request_frames = request_frames.clone();
-    let video_path = path.clone();
+    let video_source = source.clone();
     thread::spawn(move || {
         lower_worker_thread_priority();
         let result = stream_mpeg2_video_worker(
-            video_path.as_path(),
+            &video_source,
             tx.clone(),
             worker_request_frames,
             start_offset,
@@ -1739,6 +1755,7 @@ fn spawn_mpeg2_stream_state(
     });
 
     Ok(Mpeg2StreamState {
+        source,
         rx,
         frames: VecDeque::new(),
         width,
@@ -1767,22 +1784,21 @@ fn probe_first_video_pts_90k(data: &[u8]) -> Option<i64> {
 }
 
 fn estimate_mpeg_video_seek_offset(
-    path: &Path,
+    source: &MpegSource,
     target_ms: u64,
     audio: Option<&MovieAudio>,
 ) -> Result<u64> {
     if target_ms < 2_000 {
         return Ok(0);
     }
-    let file_len = fs::metadata(path)
-        .with_context(|| format!("stat movie file: {}", path.display()))?
-        .len();
+    let path = source.path();
+    let file_len = source.len().with_context(|| format!("stat movie file: {}", path.display()))?;
     // Without the decoded audio track (not kept on Vita), the duration comes
     // from the last video timestamp in the file; seeking to 0 instead would
     // leave a slow decoder behind the clock for the rest of the movie.
     let duration_ms = audio
         .and_then(|track| track.duration_ms)
-        .or_else(|| probe_mpeg_video_duration_ms(path))
+        .or_else(|| probe_mpeg_video_duration_ms(source))
         .unwrap_or(0);
 
     if file_len <= MPEG2_STREAM_CHUNK_BYTES as u64 || duration_ms == 0 {
@@ -1795,7 +1811,7 @@ fn estimate_mpeg_video_seek_offset(
         .and_then(|track| track.mpeg_stream.as_ref())
         .map(|stream| stream.transport_stream)
         .unwrap_or_else(|| {
-            read_file_prefix(path, 188 * 3)
+            source.prefix(188 * 3)
                 .map(|prefix| is_transport_stream_prefix(&prefix))
                 .unwrap_or(false)
         });
@@ -1808,8 +1824,7 @@ fn estimate_mpeg_video_seek_offset(
     let region_end = proportional
         .saturating_add(MPEG_VIDEO_SEEK_FORWARD_PROBE_BYTES)
         .min(file_len);
-    let mut file = fs::File::open(path)
-        .with_context(|| format!("open movie seek probe: {}", path.display()))?;
+    let mut file = source.open().with_context(|| format!("open movie seek probe: {}", path.display()))?;
     file.seek(SeekFrom::Start(region_start))
         .with_context(|| format!("seek movie seek probe: {}", path.display()))?;
     let mut probe = vec![0u8; region_end.saturating_sub(region_start) as usize];
@@ -1886,12 +1901,12 @@ fn mpeg_sequence_header_es(head: &[u8]) -> Option<Vec<u8>> {
 
 /// The span between the first and last video timestamps of an MPEG file,
 /// from its head and last MiB.
-fn probe_mpeg_video_duration_ms(path: &Path) -> Option<u64> {
+fn probe_mpeg_video_duration_ms(source: &MpegSource) -> Option<u64> {
     const TAIL_BYTES: u64 = 1024 * 1024;
-    let head = read_file_prefix(path, MPEG2_HEADER_PROBE_BYTES).ok()?;
+    let head = source.prefix(MPEG2_HEADER_PROBE_BYTES).ok()?;
     let first = probe_first_video_pts_90k(&head)?;
-    let mut file = fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let mut file = source.open().ok()?;
+    let len = file.len().ok()?;
     let start = len.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut tail = Vec::new();
@@ -1937,14 +1952,15 @@ fn wait_for_mpeg2_frame_request(request_frames: &Arc<AtomicUsize>, frame_idx: us
 }
 
 fn stream_mpeg2_video_worker(
-    path: &Path,
+    source: &MpegSource,
     tx: mpsc::SyncSender<Result<Mpeg2StreamEvent, String>>,
     request_frames: Arc<AtomicUsize>,
     start_offset: u64,
     initial_frame_idx: usize,
     #[allow(unused_variables)] video_origin_pts_90k: Option<i64>,
 ) -> Result<()> {
-    let prefix = read_file_prefix(path, MPEG2_HEADER_PROBE_BYTES)?;
+    let path = source.path();
+    let prefix = source.prefix(MPEG2_HEADER_PROBE_BYTES)?;
     let mut width = None;
     let mut height = None;
     let mut fps = None;
@@ -1960,8 +1976,7 @@ fn stream_mpeg2_video_worker(
         return Ok(());
     }
 
-    let mut file =
-        fs::File::open(path).with_context(|| format!("open movie file: {}", path.display()))?;
+    let mut file = source.open()?;
     if start_offset > 0 {
         file.seek(SeekFrom::Start(start_offset))
             .with_context(|| format!("seek movie video: {}", path.display()))?;
@@ -3290,6 +3305,7 @@ pub struct MovieAsset {
 
 #[derive(Debug, Clone)]
 pub struct MpegStreamAudio {
+    source: MpegSource,
     pub path: Arc<PathBuf>,
     pub num_frames: usize,
     pub first_audio_pts_ms: i64,
@@ -3595,7 +3611,7 @@ const MPEG_AUDIO_DECODE_FRAMES: usize = 4096;
 struct MpegMovieAudioDecoder {
     info: MpegStreamAudio,
     sample_rate: u32,
-    file: fs::File,
+    file: MpegReader,
     pipeline: na_mpeg2_decoder::MpegAudioPipeline,
     read_buf: Vec<u8>,
     pending: VecDeque<Frame>,
@@ -3610,8 +3626,7 @@ impl MpegMovieAudioDecoder {
         if sample_rate == 0 || info.num_frames == 0 {
             bail!("invalid MPEG movie audio stream description");
         }
-        let file = fs::File::open(info.path.as_ref())
-            .with_context(|| format!("open MPEG movie audio: {}", info.path.display()))?;
+        let file = info.source.open()?;
         let initial_silence_frames = mpeg_initial_silence_frames(&info, sample_rate);
         Ok(Self {
             info,
@@ -3631,8 +3646,7 @@ impl MpegMovieAudioDecoder {
     }
 
     fn reset_at_offset(&mut self, offset: u64, produced_frames: usize) -> Result<()> {
-        self.file = fs::File::open(self.info.path.as_ref())
-            .with_context(|| format!("reopen MPEG movie audio: {}", self.info.path.display()))?;
+        self.file = self.info.source.open()?;
         if offset > 0 {
             self.file
                 .seek(SeekFrom::Start(offset))
@@ -3658,7 +3672,7 @@ impl MpegMovieAudioDecoder {
             / audio_frames as u128)
             .min(self.info.file_len as u128) as u64;
         let start = proportional.saturating_sub(backtrack.min(proportional));
-        align_mpeg_container_seek(self.info.path.as_ref(), start, self.info.transport_stream)
+        align_mpeg_container_seek(&self.info.source, start, self.info.transport_stream)
     }
 
     fn prime_seek_from_offset(
@@ -3839,7 +3853,7 @@ impl KiraStreamingDecoder for MpegMovieAudioDecoder {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn align_mpeg_container_seek(path: &Path, offset: u64, transport_stream: bool) -> Result<u64> {
+fn align_mpeg_container_seek(source: &MpegSource, offset: u64, transport_stream: bool) -> Result<u64> {
     if offset == 0 {
         return Ok(0);
     }
@@ -3847,11 +3861,9 @@ fn align_mpeg_container_seek(path: &Path, offset: u64, transport_stream: bool) -
         return Ok(offset - offset % 188);
     }
 
-    let file_len = fs::metadata(path)
-        .with_context(|| format!("stat MPEG seek source: {}", path.display()))?
-        .len();
-    let mut file = fs::File::open(path)
-        .with_context(|| format!("open MPEG seek source: {}", path.display()))?;
+    let path = source.path();
+    let file_len = source.len()?;
+    let mut file = source.open()?;
     file.seek(SeekFrom::Start(offset))
         .with_context(|| format!("seek MPEG source: {}", path.display()))?;
     let probe_len = (1024 * 1024u64).min(file_len.saturating_sub(offset)) as usize;
@@ -4431,7 +4443,8 @@ fn decode_wmv_preview_frame(path: &Path) -> Result<Arc<RgbaImage>> {
     Ok(Arc::new(wmv_yuv_frame_to_rgba(&decoded.frame)))
 }
 
-fn decode_mpeg2_preview_frame(path: &Path) -> Result<Arc<RgbaImage>> {
+fn decode_mpeg2_preview_frame(source: &MpegSource) -> Result<Arc<RgbaImage>> {
+    let path = source.path();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let bytes = read_movie_bytes(path)?;
@@ -4445,8 +4458,7 @@ fn decode_mpeg2_preview_frame(path: &Path) -> Result<Arc<RgbaImage>> {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let mut file =
-            fs::File::open(path).with_context(|| format!("open movie file: {}", path.display()))?;
+        let mut file = source.open()?;
         let mut pipeline = na_mpeg2_decoder::MpegVideoPipeline::new();
         let mut first = None;
         let mut buf = vec![0u8; MPEG2_STREAM_CHUNK_BYTES];
@@ -4730,24 +4742,21 @@ fn decode_wmv_audio_for_path(path: &Path, cancel: &AtomicBool) -> Result<Option<
     }))
 }
 
-fn decode_mpeg2_audio_for_path(path: &Path, cancel: &AtomicBool) -> Result<Option<MovieAudio>> {
-    if let Some(audio) = quick_probe_mpeg2_stream_audio(path, cancel)? {
+fn decode_mpeg2_audio_for_source(source: &MpegSource, cancel: &AtomicBool) -> Result<Option<MovieAudio>> {
+    if let Some(audio) = quick_probe_mpeg2_stream_audio(source, cancel)? {
         return Ok(Some(audio));
     }
 
     // Files without usable MPEG-audio PTS (and DVD private audio) retain the
     // compatibility fallback.  Normal MP1/2/3 program streams never take this
     // full-scan path, so playback can start after bounded head/tail reads.
-    decode_mpeg2_audio_full_probe_or_static(path, cancel)
+    decode_mpeg2_audio_full_probe_or_static(source, cancel)
 }
 
-fn quick_probe_mpeg2_stream_audio(path: &Path, cancel: &AtomicBool) -> Result<Option<MovieAudio>> {
-    let mut file =
-        fs::File::open(path).with_context(|| format!("open movie file: {}", path.display()))?;
-    let file_len = file
-        .metadata()
-        .with_context(|| format!("stat movie file: {}", path.display()))?
-        .len();
+fn quick_probe_mpeg2_stream_audio(source: &MpegSource, cancel: &AtomicBool) -> Result<Option<MovieAudio>> {
+    let path = source.path();
+    let mut file = source.open()?;
+    let file_len = file.len()?;
     if file_len == 0 {
         return Ok(None);
     }
@@ -4858,6 +4867,7 @@ fn quick_probe_mpeg2_stream_audio(path: &Path, cancel: &AtomicBool) -> Result<Op
     Ok(Some(MovieAudio {
         samples: Arc::new(Vec::new()),
         mpeg_stream: Some(MpegStreamAudio {
+            source: source.clone(),
             path: Arc::new(path.to_path_buf()),
             num_frames,
             first_audio_pts_ms: pts90k_to_ms(head.first_audio_pts_90k),
@@ -4877,12 +4887,12 @@ fn quick_probe_mpeg2_stream_audio(path: &Path, cancel: &AtomicBool) -> Result<Op
 }
 
 fn decode_mpeg2_audio_full_probe_or_static(
-    path: &Path,
+    source: &MpegSource,
     cancel: &AtomicBool,
 ) -> Result<Option<MovieAudio>> {
-    let mut file =
-        fs::File::open(path).with_context(|| format!("open movie file: {}", path.display()))?;
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let path = source.path();
+    let mut file = source.open()?;
+    let file_len = file.len()?;
     let mut probe = na_mpeg2_decoder::MpegAudioProbePipeline::new();
     let mut buf = vec![0u8; MPEG2_STREAM_CHUNK_BYTES];
     let mut prefix = Vec::new();
@@ -4925,6 +4935,7 @@ fn decode_mpeg2_audio_full_probe_or_static(
         return Ok(Some(MovieAudio {
             samples: Arc::new(Vec::new()),
             mpeg_stream: Some(MpegStreamAudio {
+                source: source.clone(),
                 path: Arc::new(path.to_path_buf()),
                 num_frames: info.num_frames,
                 first_audio_pts_ms: info.first_audio_pts_ms,
@@ -4945,7 +4956,7 @@ fn decode_mpeg2_audio_full_probe_or_static(
         }));
     }
 
-    decode_mpeg2_audio_static_fallback(path, cancel)
+    decode_mpeg2_audio_static_fallback(source, cancel)
 }
 
 fn is_transport_stream_prefix(prefix: &[u8]) -> bool {
@@ -5001,12 +5012,12 @@ fn pts90k_to_ms(pts: i64) -> i64 {
 }
 
 fn decode_mpeg2_audio_static_fallback(
-    path: &Path,
+    source: &MpegSource,
     cancel: &AtomicBool,
 ) -> Result<Option<MovieAudio>> {
+    let path = source.path();
     let mut chunks = Vec::<na_mpeg2_decoder::MpegAudioF32>::new();
-    let mut file =
-        fs::File::open(path).with_context(|| format!("open movie file: {}", path.display()))?;
+    let mut file = source.open()?;
     let mut pipeline = na_mpeg2_decoder::MpegAudioPipeline::new();
     let mut buf = vec![0u8; MPEG2_STREAM_CHUNK_BYTES];
 
@@ -5216,7 +5227,8 @@ fn decode_wmv_asset(path: &Path) -> Result<MovieAsset> {
 }
 
 fn decode_mpeg2_asset(path: &Path) -> Result<MovieAsset> {
-    let prefix = read_file_prefix(path, MPEG2_HEADER_PROBE_BYTES)
+    let source = MpegSource::acquire(path)?;
+    let prefix = source.prefix(MPEG2_HEADER_PROBE_BYTES)
         .with_context(|| format!("read movie header: {}", path.display()))?;
     let mut width = None;
     let mut height = None;
@@ -5226,7 +5238,7 @@ fn decode_mpeg2_asset(path: &Path) -> Result<MovieAsset> {
         height = Some(h.height as u32);
         fps = siglus_assets::mpeg2::fps_from_frame_rate_code(h.frame_rate_code);
     }
-    let frame = decode_mpeg2_preview_frame(path)?;
+    let frame = decode_mpeg2_preview_frame(&source)?;
     let info = MovieInfo {
         path: path.to_path_buf(),
         width: width.or(Some(frame.width)),
@@ -5974,6 +5986,7 @@ mod mpeg_video_pts_tests {
     fn state(frames: VecDeque<Mpeg2DecodedFrame>, timer_ms: u64) -> Mpeg2StreamState {
         let (_tx, rx) = mpsc::channel::<Result<Mpeg2StreamEvent, String>>();
         Mpeg2StreamState {
+            source: super::MpegSource::Standalone(std::path::PathBuf::new()),
             rx,
             frames,
             width: Some(1),
@@ -6450,7 +6463,7 @@ mod streaming_teardown_tests {
     fn exercise(restart: bool, explicit_stop: bool) {
         let file = GeneratedMovie::new();
         let track =
-            decode_mpeg2_audio_for_path(&file.0.join("generated.mpg"), &AtomicBool::new(false))
+            decode_mpeg2_audio_for_source(&MpegSource::Standalone(file.0.join("generated.mpg")), &AtomicBool::new(false))
                 .unwrap()
                 .expect("generated valid MPEG track");
         let stream = track
