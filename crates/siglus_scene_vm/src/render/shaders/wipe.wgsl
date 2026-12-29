@@ -121,31 +121,38 @@ fn move_rect(direction: i32, mode: i32, progress: f32, incoming: bool) -> vec4<f
     return rect;
 }
 
-fn scale_rect(mode: i32, scale_value: f32) -> vec4<f32> {
+// Classify inclusive logical pixel centers before normalizing the source UV.
+fn rect_sample_pixels(tex: texture_2d<f32>, smp: sampler, pixel: vec2<f32>, rect: vec4<f32>, alpha: f32) -> vec4<f32> {
+    if (any(pixel < rect.xy) || any(pixel > rect.xy + rect.zw)) {
+        return vec4<f32>(0.0);
+    }
+    let local = (pixel - rect.xy) / max(rect.zw, vec2<f32>(0.000001));
+    let c = textureSample(tex, smp, clamp(local, vec2<f32>(0.0), vec2<f32>(1.0)));
+    return vec4<f32>(c.rgb, c.a * alpha);
+}
+
+fn scale_rect_pixels(mode: i32, scale_value: f32) -> vec4<f32> {
     let s = max(scale_value, 0.000001);
-    var anchor = vec2<f32>(0.5, 0.5);
+    let dims = wipe.kind_progress.zw;
+    var anchor = dims * 0.5;
     var scale = vec2<f32>(s, s);
     switch mode {
         case 1: { anchor = vec2<f32>(0.0, 0.0); }
-        case 2: { anchor = vec2<f32>(1.0, 0.0); }
-        case 3: { anchor = vec2<f32>(0.0, 1.0); }
-        case 4: { anchor = vec2<f32>(1.0, 1.0); }
+        case 2: { anchor = vec2<f32>(dims.x, 0.0); }
+        case 3: { anchor = vec2<f32>(0.0, dims.y); }
+        case 4: { anchor = dims; }
         case 5: { scale.x = 1.0; }
         case 6: { scale.y = 1.0; }
         case 7: { anchor = vec2<f32>(0.0, 0.0); scale.x = 1.0; }
-        case 8: { anchor = vec2<f32>(0.0, 1.0); scale.x = 1.0; }
+        case 8: { anchor = vec2<f32>(0.0, dims.y); scale.x = 1.0; }
         case 9: { anchor = vec2<f32>(0.0, 0.0); scale.y = 1.0; }
-        case 10: { anchor = vec2<f32>(1.0, 0.0); scale.y = 1.0; }
+        case 10: { anchor = vec2<f32>(dims.x, 0.0); scale.y = 1.0; }
         case 11: {
-            anchor = clamp(
-                vec2<f32>(option(2) / max(wipe.kind_progress.z, 1.0), option(3) / max(wipe.kind_progress.w, 1.0)),
-                vec2<f32>(0.0),
-                vec2<f32>(1.0),
-            );
+            anchor = clamp(vec2<f32>(option(2), option(3)), vec2<f32>(0.0), dims);
         }
         default: {}
     }
-    return vec4<f32>(anchor * (vec2<f32>(1.0) - scale), scale);
+    return vec4<f32>(anchor * (vec2<f32>(1.0) - scale), dims * scale);
 }
 
 fn scale_uv(mode: i32, rate_in: f32) -> vec4<f32> {
@@ -232,7 +239,7 @@ fn wipe_shimi_source(color_in: vec4<f32>, fade: f32, progress: f32, reverse: boo
     return color;
 }
 
-fn affected_color(uv: vec2<f32>) -> vec4<f32> {
+fn affected_color(uv: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
     let kind = i32(round(wipe.kind_progress.x));
     let p = clamp(wipe.kind_progress.y, 0.0, 1.0);
     let current = textureSample(current_tex, current_smp, uv);
@@ -275,27 +282,28 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     if (p >= 1.0) { return current; }
 
     if (kind == 200) {
+        let dims = vec4<f32>(wipe.kind_progress.zw, wipe.kind_progress.zw);
         let direction = ((i32(option(0)) % 4) + 4) % 4;
         // Op1 = 次絵 (NEW / current_tex) incoming movement,
         // Op2 = 元絵 (OLD / next_tex) outgoing movement.
         let new_mode = i32(option(1));
         let old_mode = i32(option(2));
-        let new_c = rect_sample(current_tex, current_smp, uv, move_rect(direction, new_mode, p, true), 1.0);
-        let old_c = rect_sample(next_tex, next_smp, uv, move_rect(direction, old_mode, p, false), 1.0);
+        let new_c = rect_sample_pixels(current_tex, current_smp, pixel, move_rect(direction, new_mode, p, true) * dims, 1.0);
+        let old_c = rect_sample_pixels(next_tex, next_smp, pixel, move_rect(direction, old_mode, p, false) * dims, 1.0);
         return select(alpha_over(old_c, new_c), alpha_over(new_c, old_c), new_mode == 0);
     }
     if (kind == 210) {
         // 次絵を拡大表示: NEW expands over stationary OLD.
-        let rect = scale_rect(i32(option(0)), p);
+        let rect = scale_rect_pixels(i32(option(0)), p);
         let alpha = select(1.0, p, i32(option(1)) == 1);
-        let moving = rect_sample(current_tex, current_smp, uv, rect, alpha);
+        let moving = rect_sample_pixels(current_tex, current_smp, pixel, rect, alpha);
         return alpha_over(next, moving);
     }
     if (kind == 211) {
         // 元絵を縮小表示: OLD shrinks over stationary NEW.
-        let rect = scale_rect(i32(option(0)), 1.0 - p);
+        let rect = scale_rect_pixels(i32(option(0)), 1.0 - p);
         let alpha = select(1.0, 1.0 - p, i32(option(1)) == 1);
-        let moving = rect_sample(next_tex, next_smp, uv, rect, alpha);
+        let moving = rect_sample_pixels(next_tex, next_smp, pixel, rect, alpha);
         return alpha_over(current, moving);
     }
     if (kind == 212) {
@@ -425,5 +433,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return mix(next, current, t);
     }
     let under = textureSample(under_tex, under_smp, uv);
-    return alpha_over(under, affected_color(uv));
+    return alpha_over(under, affected_color(uv, in.pos.xy));
 }
