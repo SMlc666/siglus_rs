@@ -322,21 +322,19 @@ fn affected_color(uv: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
         return alpha_over(current, old_c);
     }
     if (kind == 215) {
-        let sx = clamp(option(2) / max(wipe.kind_progress.z, 1.0), 0.0, 1.0);
-        let sy = clamp(option(3) / max(wipe.kind_progress.w, 1.0), 0.0, 1.0);
-        let ex = clamp(option(4) / max(wipe.kind_progress.z, 1.0), 0.0, 1.0);
-        let ey = clamp(option(5) / max(wipe.kind_progress.w, 1.0), 0.0, 1.0);
-        let specified = vec4<f32>(min(sx, ex), min(sy, ey), max(abs(ex - sx), 1.0 / max(wipe.kind_progress.z, 1.0)), max(abs(ey - sy), 1.0 / max(wipe.kind_progress.w, 1.0)));
+        let dims = wipe.kind_progress.zw;
+        let start = clamp(vec2<f32>(option(2), option(3)), vec2<f32>(0.0), dims);
+        let end = clamp(vec2<f32>(option(4), option(5)), vec2<f32>(0.0), dims);
+        let specified = vec4<f32>(min(start, end), max(abs(end - start), vec2<f32>(1.0)));
+        let full = vec4<f32>(0.0, 0.0, dims);
         let alpha_mode = i32(option(0));
         let alpha = select(select(1.0, 1.0 - p, alpha_mode == 2), p, alpha_mode == 1);
         if (i32(option(1)) == 0) {
-            // Op1=0: NEW expands from specified rect to full screen over OLD.
-            let rect = mix(specified, vec4<f32>(0.0, 0.0, 1.0, 1.0), p);
-            return alpha_over(next, rect_sample(current_tex, current_smp, uv, rect, alpha));
+            let rect = mix(specified, full, p);
+            return alpha_over(next, rect_sample_pixels(current_tex, current_smp, pixel, rect, alpha));
         }
-        // Op1=1: OLD shrinks from full screen to specified rect over NEW.
-        let rect = mix(vec4<f32>(0.0, 0.0, 1.0, 1.0), specified, p);
-        return alpha_over(current, rect_sample(next_tex, next_smp, uv, rect, alpha));
+        let rect = mix(full, specified, p);
+        return alpha_over(current, rect_sample_pixels(next_tex, next_smp, pixel, rect, alpha));
     }
     if (kind == 220 || kind == 221) {
         let vertical = option(0) == 0.0;
