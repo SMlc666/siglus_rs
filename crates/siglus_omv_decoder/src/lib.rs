@@ -50,11 +50,13 @@ pub struct TheoraFile {
     audio_channels: i32,
     audio_sample_rate: i32,
     has_audio_stream: bool,
-    audio_stream: Option<VorbisStream>,
+    audio_stream: Option<VorbisStream<Cursor<SharedBytes>>>,
 }
 
-struct VorbisStream {
-    reader: PacketReader<Cursor<SharedBytes>>,
+/// Incremental Vorbis decoder for one logical audio stream multiplexed with
+/// other Ogg streams. Reader ownership stays with the caller/decoder.
+pub struct VorbisStream<R: Read + Seek> {
+    reader: PacketReader<R>,
     serial: u32,
     ident: IdentHeader,
     setup: SetupHeader,
@@ -413,8 +415,19 @@ impl TheoraFile {
     }
 }
 
-impl VorbisStream {
-    fn open(source: Cursor<SharedBytes>) -> Result<Option<Self>> {
+impl<R: Read + Seek> VorbisStream<R> {
+    fn open(source: R) -> Result<Option<Self>> {
+        Self::open_with_policy(source, false)
+    }
+
+    /// Inspect only the initial multiplexed logical streams. A conforming Ogg
+    /// stream presents all BOS pages before subsequent non-BOS pages; a video-
+    /// only stream can therefore be identified without scanning its payload.
+    pub fn open_initial(source: R) -> Result<Option<Self>> {
+        Self::open_with_policy(source, true)
+    }
+
+    fn open_with_policy(source: R, initial_only: bool) -> Result<Option<Self>> {
         let mut reader = PacketReader::new(source);
         let mut audio_serial = None;
         let mut headers = Vec::with_capacity(3);
@@ -427,6 +440,9 @@ impl VorbisStream {
                 && &packet.data[1..7] == b"vorbis"
             {
                 audio_serial = Some(serial);
+            }
+            if audio_serial.is_none() && initial_only && !packet.first_in_stream() {
+                return Ok(None);
             }
             if Some(serial) != audio_serial {
                 continue;
@@ -459,7 +475,16 @@ impl VorbisStream {
         Ok(None)
     }
 
-    fn read_samples(&mut self, out: &mut [f32]) -> Result<usize> {
+    /// The stream serial, channel count and sample rate of the verified headers.
+    pub fn audio_info(&self) -> (u32, u16, u32) {
+        (
+            self.serial,
+            self.ident.audio_channels as u16,
+            self.ident.audio_sample_rate,
+        )
+    }
+
+    pub fn read_samples(&mut self, out: &mut [f32]) -> Result<usize> {
         let mut written = 0;
         while written < out.len() {
             if self.pending_offset < self.pending_samples.len() {
@@ -490,6 +515,61 @@ impl VorbisStream {
         }
         Ok(written)
     }
+}
+
+/// Locate the exact Vorbis end granule (PCM frames per channel). Usually the
+/// audio EOS page is near the physical end; an earlier EOS from audio shorter
+/// than video falls back to streaming complete validated packets, never
+/// materializing the movie or decoding its PCM. The owner may cancel either.
+pub fn probe_vorbis_end_granule<R: Read + Seek>(
+    mut source: R,
+    ogg_start: u64,
+    serial: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<u64>> {
+    use std::sync::atomic::Ordering;
+    fn scan<R: Read + Seek>(
+        source: &mut R,
+        start: u64,
+        serial: u32,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<u64>> {
+        source.seek(SeekFrom::Start(start))?;
+        let mut packets = PacketReader::new(source);
+        while !cancel.load(Ordering::Acquire) {
+            let Some(packet) = packets.read_packet().context("probe Ogg end granule")? else {
+                break;
+            };
+            if packet.stream_serial() == serial && packet.last_in_stream() {
+                let granule = packet.absgp_page();
+                if granule == u64::MAX {
+                    bail!("Vorbis EOS page has no valid granule");
+                }
+                return Ok(Some(granule));
+            }
+        }
+        Ok(None)
+    }
+
+    let end = source.seek(SeekFrom::End(0))?;
+    if ogg_start >= end {
+        bail!("embedded Ogg stream starts outside resource");
+    }
+    for window in [256 * 1024u64, 4 * 1024 * 1024, 32 * 1024 * 1024] {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let start = end.saturating_sub(window).max(ogg_start);
+        if start == ogg_start {
+            break;
+        }
+        // A partial window can start inside a continued packet. Widen before
+        // interpreting an error; a full stream scan below must validate it.
+        if let Ok(Some(granule)) = scan(&mut source, start, serial, cancel) {
+            return Ok(Some(granule));
+        }
+    }
+    scan(&mut source, ogg_start, serial, cancel)
 }
 
 fn pack_theorafile_frame(ycbcr: &theora_rs::YCbCrRef<'_>) -> Result<Vec<u8>> {
