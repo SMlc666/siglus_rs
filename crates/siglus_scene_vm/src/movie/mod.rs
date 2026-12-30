@@ -1,5 +1,10 @@
 mod mpeg_source;
 use mpeg_source::{MpegReader, MpegSource};
+mod omv_source;
+use omv_source::OmvSource;
+pub use omv_source::OmvStreamAudio;
+#[cfg(not(target_arch = "wasm32"))]
+use omv_source::OmvMovieAudioDecoder;
 
 use crate::platform_time::Duration;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -243,12 +248,12 @@ impl Drop for Mpeg2StreamState {
     }
 }
 
-struct Mpeg2AudioTask {
+struct MovieAudioTask {
     rx: Receiver<Result<Option<MovieAudio>, String>>,
     cancel: Arc<AtomicBool>,
 }
 
-impl Drop for Mpeg2AudioTask {
+impl Drop for MovieAudioTask {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
     }
@@ -305,17 +310,6 @@ impl Drop for WmvStreamState {
     }
 }
 
-struct WmvAudioTask {
-    rx: Receiver<Result<Option<MovieAudio>, String>>,
-    cancel: Arc<AtomicBool>,
-}
-
-impl Drop for WmvAudioTask {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-    }
-}
-
 enum OmvStreamEvent {
     Info {
         width: u32,
@@ -337,6 +331,10 @@ enum OmvStreamEvent {
 }
 
 struct OmvStreamState {
+    source: Arc<OmvSource>,
+    audio_task: Option<MovieAudioTask>,
+    audio: Option<MovieAudio>,
+    audio_ready: bool,
     rx: Receiver<Result<OmvStreamEvent, String>>,
     frames: VecDeque<(usize, Arc<RgbaImage>)>,
     loop_head_frames: VecDeque<(usize, Arc<RgbaImage>)>,
@@ -368,6 +366,34 @@ struct OmvStreamState {
     idle_frames: u32,
 }
 
+impl OmvStreamState {
+    fn poll_global_audio(&mut self) {
+        if self.audio_ready { return; }
+        if self.audio_task.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = cancel.clone();
+            let source = self.source.clone();
+            thread::spawn(move || {
+                lower_worker_thread_priority();
+                let result = source.probe_audio(worker_cancel.as_ref())
+                    .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(result);
+            });
+            self.audio_task = Some(MovieAudioTask { rx, cancel });
+        }
+        let task = self.audio_task.as_ref().expect("OMV audio task exists");
+        match task.rx.try_recv() {
+            Ok(Ok(audio)) => self.audio = audio,
+            Ok(Err(error)) => eprintln!("[SG_MOV] OMV audio decode failed: {error}"),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => eprintln!("[SG_MOV] OMV audio worker disconnected"),
+        }
+        self.audio_task = None;
+        self.audio_ready = true;
+    }
+}
+
 impl Drop for OmvStreamState {
     fn drop(&mut self) {
         self.request_frame.store(usize::MAX, Ordering::Release);
@@ -386,10 +412,10 @@ pub struct MovieManager {
     preview_cache: HashMap<PathBuf, Arc<RgbaImage>>,
     decode_tasks: HashMap<PathBuf, Receiver<Result<MovieAsset, String>>>,
     mpeg2_audio_cache: HashMap<PathBuf, Option<MovieAudio>>,
-    mpeg2_audio_tasks: HashMap<PathBuf, Mpeg2AudioTask>,
+    mpeg2_audio_tasks: HashMap<PathBuf, MovieAudioTask>,
     mpeg2_streams: HashMap<PathBuf, Mpeg2StreamState>,
     wmv_audio_cache: HashMap<PathBuf, Option<MovieAudio>>,
-    wmv_audio_tasks: HashMap<PathBuf, WmvAudioTask>,
+    wmv_audio_tasks: HashMap<PathBuf, MovieAudioTask>,
     wmv_streams: HashMap<PathBuf, WmvStreamState>,
     omv_streams: HashMap<PathBuf, OmvStreamState>,
     playbacks: HashMap<u64, MoviePlayback>,
@@ -550,6 +576,9 @@ impl MovieManager {
             }
         }
         for state in self.omv_streams.values() {
+            if let Some(audio) = state.audio.as_ref() {
+                add_audio(&mut seen_audio, &mut stats, audio);
+            }
             for (_, frame) in &state.frames {
                 add_frame(&mut seen_frames, &mut stats, frame);
             }
@@ -846,7 +875,7 @@ impl MovieManager {
         file_name: &str,
         timer_ms: u64,
     ) -> Result<Option<MovieStreamFrame>> {
-        self.poll_global_movie_frame_with_loop(file_name, timer_ms, false)
+        self.poll_movie_frame(file_name, timer_ms, false, true)
     }
 
     pub fn poll_global_movie_frame_with_loop(
@@ -854,6 +883,18 @@ impl MovieManager {
         file_name: &str,
         timer_ms: u64,
         loop_flag: bool,
+    ) -> Result<Option<MovieStreamFrame>> {
+        // Existing OBJECT movies retain their video-only native OMV policy.
+        // Their audio EOF/loop lifecycle is not interchangeable with GLOBAL.MOV.
+        self.poll_movie_frame(file_name, timer_ms, loop_flag, false)
+    }
+
+    fn poll_movie_frame(
+        &mut self,
+        file_name: &str,
+        timer_ms: u64,
+        loop_flag: bool,
+        allow_global_omv_audio: bool,
     ) -> Result<Option<MovieStreamFrame>> {
         let path = self.resolve_mov_path_cached(file_name)?;
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -866,7 +907,7 @@ impl MovieManager {
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "omv" {
-            return self.poll_omv_stream_frame_for_path(path, timer_ms, loop_flag);
+            return self.poll_omv_stream_frame_for_path(path, timer_ms, loop_flag, allow_global_omv_audio);
         }
         if is_wmv_extension(&ext) {
             return self.poll_wmv_stream_frame_for_path(path, timer_ms, loop_flag);
@@ -1087,7 +1128,7 @@ impl MovieManager {
                 let _ = tx.send(result);
             });
             self.mpeg2_audio_tasks
-                .insert(path.to_path_buf(), Mpeg2AudioTask { rx, cancel });
+                .insert(path.to_path_buf(), MovieAudioTask { rx, cancel });
             return (None, false);
         }
 
@@ -1271,7 +1312,7 @@ impl MovieManager {
                 let _ = tx.send(result);
             });
             self.wmv_audio_tasks
-                .insert(path.to_path_buf(), WmvAudioTask { rx, cancel });
+                .insert(path.to_path_buf(), MovieAudioTask { rx, cancel });
             return (None, false);
         }
 
@@ -1296,11 +1337,22 @@ impl MovieManager {
         path: PathBuf,
         timer_ms: u64,
         loop_flag: bool,
+        allow_global_audio: bool,
     ) -> Result<Option<MovieStreamFrame>> {
         if !self.omv_streams.contains_key(&path) {
             let state = spawn_omv_stream_state(path.clone())?;
             self.omv_streams.insert(path.clone(), state);
         }
+        // Only the new detached GLOBAL A/V route uses an audio admission
+        // barrier. It is asynchronous, never blocks script/renderer time, and
+        // prevents a short movie losing its soundtrack while metadata probes.
+        let warming_audio = if allow_global_audio {
+            let state = self.omv_streams.get_mut(&path).expect("OMV stream");
+            let warming = !state.audio_ready;
+            state.poll_global_audio();
+            warming
+        } else { false };
+        let media_timer_ms = if warming_audio { 0 } else { timer_ms };
         #[cfg(feature = "virtual-clock")]
         if let Some(state) = self.omv_streams.get_mut(&path) {
             settle_omv_stream(&path, state, None, |state| {
@@ -1327,8 +1379,8 @@ impl MovieManager {
                     })
                     .filter(|duration| *duration > 0)
             })
-            .map(|duration| timer_ms % duration)
-            .unwrap_or(timer_ms);
+            .map(|duration| media_timer_ms % duration)
+            .unwrap_or(media_timer_ms);
         let desired_before_drain = self.omv_streams.get(&path).and_then(|state| {
             if let Some(frame_times) = state.frame_times.as_deref() {
                 return omv_frame_for_time(frame_times, effective_timer_ms);
@@ -1443,16 +1495,23 @@ impl MovieManager {
             }
         });
 
+        let (audio, audio_ready, total_ms) = if allow_global_audio {
+            let audio = state.audio.as_ref().filter(|track| media_timer_ms < track.end_ms()).cloned();
+            let total = if state.audio_ready {
+                stream_duration_ms(video_total_ms, state.audio.as_ref().map(MovieAudio::end_ms), state.done)
+            } else { None };
+            (audio, state.audio_ready, total)
+        } else { (None, true, video_total_ms) };
         Ok(Some(MovieStreamFrame {
             frame,
             frame_idx: actual_frame_idx,
             fps: state.fps,
-            total_ms: video_total_ms,
-            audio: None,
-            audio_ready: true,
+            total_ms,
+            audio,
+            audio_ready,
             decoded_now: false,
             frame_idx_is_decode_order: false,
-            clamped_timer_ms: None,
+            clamped_timer_ms: warming_audio.then_some(0),
             source_size: state.width.zip(state.height),
         }))
     }
@@ -1522,6 +1581,15 @@ impl MovieManager {
             (
                 MoviePlaybackHandle::Streaming(audio.play_streaming(TrackKind::Mov, data)?),
                 0,
+            )
+        } else if let Some(stream) = track.omv_stream.as_ref() {
+            let decoder = OmvMovieAudioDecoder::new(stream.clone())?;
+            let mut data = StreamingSoundData::from_decoder(decoder)
+                .start_position(local_offset_ms as f64 / 1000.0);
+            if loop_flag { data = data.loop_region(..); }
+            (
+                MoviePlaybackHandle::Streaming(audio.play_streaming(TrackKind::Mov, data)?),
+                track.start_ms,
             )
         } else if let Some(stream) = track.wmv_stream.as_ref() {
             let mut decoder = WmvMovieAudioDecoder::new(stream.clone(), track.sample_rate)?;
@@ -2667,19 +2735,16 @@ fn wmv_yuv_frame_to_rgba(frame: &wmv_decoder::YuvFrame) -> RgbaImage {
 }
 
 fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
-    let scoped_bytes: Option<Arc<[u8]>> = if game_fs::scoped_provider_active() {
-        Some(Arc::from(read_movie_bytes(&path)?))
-    } else {
-        None
-    };
+    let source = OmvSource::acquire(path)?;
+    let audio_ready = !source.has_detached_audio();
+    let worker_source = source.clone();
     let (tx, rx) = mpsc::sync_channel(OMV_STREAM_CHANNEL_CAPACITY);
     let request_frame = Arc::new(AtomicUsize::new(0));
     let worker_request_frame = request_frame.clone();
     thread::spawn(move || {
         lower_worker_thread_priority();
         let result = stream_omv_video_worker(
-            path.as_path(),
-            scoped_bytes,
+            worker_source,
             tx.clone(),
             worker_request_frame,
         );
@@ -2688,6 +2753,10 @@ fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
         }
     });
     Ok(OmvStreamState {
+        source,
+        audio_task: None,
+        audio: None,
+        audio_ready,
         rx,
         frames: VecDeque::new(),
         loop_head_frames: VecDeque::new(),
@@ -2710,57 +2779,14 @@ fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
     })
 }
 
-enum OmvOggReader {
-    File(std::io::BufReader<fs::File>),
-    Memory(std::io::Cursor<Arc<[u8]>>),
-}
-
-impl Read for OmvOggReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::File(r) => r.read(buf),
-            Self::Memory(r) => r.read(buf),
-        }
-    }
-}
-
-impl Seek for OmvOggReader {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        match self {
-            Self::File(r) => r.seek(pos),
-            Self::Memory(r) => r.seek(pos),
-        }
-    }
-}
-
-fn open_omv_ogg_reader(
-    omv: &siglus_assets::omv::OmvFile,
-    path: &Path,
-    scoped_bytes: Option<&Arc<[u8]>>,
-) -> Result<OmvOggReader> {
-    if let Some(bytes) = scoped_bytes {
-        Ok(OmvOggReader::Memory(
-            omv.open_embedded_ogg_cursor(Arc::clone(bytes))?,
-        ))
-    } else {
-        Ok(OmvOggReader::File(omv.open_embedded_ogg_reader(path)?))
-    }
-}
-
 fn stream_omv_video_worker(
-    path: &Path,
-    scoped_bytes: Option<Arc<[u8]>>,
+    source: Arc<OmvSource>,
     tx: mpsc::SyncSender<Result<OmvStreamEvent, String>>,
     request_frame: Arc<AtomicUsize>,
 ) -> Result<()> {
-    let omv = if let Some(bytes) = scoped_bytes.as_ref() {
-        siglus_assets::omv::OmvFile::open_from_bytes(bytes)
-            .with_context(|| format!("open OMV index from scoped VFS: {}", path.display()))?
-    } else {
-        siglus_assets::omv::OmvFile::open(path)
-            .with_context(|| format!("open OMV index: {}", path.display()))?
-    };
-    let reader = open_omv_ogg_reader(&omv, path, scoped_bytes.as_ref())
+    let path = source.path();
+    let omv = source.index().with_context(|| format!("open OMV index: {}", path.display()))?;
+    let reader = source.ogg_reader(&omv)
         .with_context(|| format!("open embedded Ogg stream: {}", path.display()))?;
     let mut video_tf = siglus_omv_decoder::TheoraVideoStream::open(reader)
         .with_context(|| format!("open streaming Theora decoder: {}", path.display()))?;
@@ -2852,7 +2878,7 @@ fn stream_omv_video_worker(
                         target_frame,
                         index_err
                     );
-                    let reader = open_omv_ogg_reader(&omv, path, scoped_bytes.as_ref())
+                    let reader = source.ogg_reader(&omv)
                         .with_context(|| {
                             format!("reopen embedded Ogg stream: {}", path.display())
                         })?;
@@ -3356,6 +3382,8 @@ pub struct MovieAudio {
     /// Present for native ASF/WMA playback. The compressed stream is decoded
     /// incrementally by Kira rather than materializing the entire soundtrack.
     pub wmv_stream: Option<WmvStreamAudio>,
+    /// Present only for admitted hosted GLOBAL.MOV Vorbis streaming.
+    pub omv_stream: Option<OmvStreamAudio>,
     pub channels: u16,
     pub sample_rate: u32,
     pub start_ms: u64,
@@ -4330,6 +4358,7 @@ fn build_movie_audio_from_parts(
                 Some(((frames_len as f64) * 1000.0 / sample_rate as f64).round() as u64);
             Ok(Some(MovieAudio {
                 samples: Arc::new(audio_samples),
+                omv_stream: None,
                 mpeg_stream: None,
                 wmv_stream: None,
                 channels,
@@ -4551,19 +4580,9 @@ fn decode_omv_preview_frame(path: &Path) -> Result<Arc<RgbaImage>> {
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let scoped_bytes: Option<Arc<[u8]>> = if game_fs::scoped_provider_active() {
-            Some(Arc::from(read_movie_bytes(path)?))
-        } else {
-            None
-        };
-        let omv = if let Some(bytes) = scoped_bytes.as_ref() {
-            siglus_assets::omv::OmvFile::open_from_bytes(bytes)
-                .with_context(|| format!("open OMV index from scoped VFS: {}", path.display()))?
-        } else {
-            siglus_assets::omv::OmvFile::open(path)
-                .with_context(|| format!("open OMV index: {}", path.display()))?
-        };
-        let reader = open_omv_ogg_reader(&omv, path, scoped_bytes.as_ref())
+        let source = OmvSource::acquire(path.to_owned())?;
+        let omv = source.index()?;
+        let reader = source.ogg_reader(&omv)
             .with_context(|| format!("open embedded Ogg stream: {}", path.display()))?;
         let mut stream = siglus_omv_decoder::TheoraVideoStream::open(reader)
             .with_context(|| format!("open streaming Theora decoder: {}", path.display()))?;
@@ -4676,6 +4695,7 @@ fn decode_wmv_audio_full_from_reader<R: Read + Seek>(
     );
     Ok(Some(MovieAudio {
         samples: Arc::new(samples),
+        omv_stream: None,
         mpeg_stream: None,
         wmv_stream: None,
         channels,
@@ -4748,6 +4768,7 @@ fn decode_wmv_audio_for_path(path: &Path, cancel: &AtomicBool) -> Result<Option<
 
     Ok(Some(MovieAudio {
         samples: Arc::new(Vec::new()),
+        omv_stream: None,
         mpeg_stream: None,
         wmv_stream: Some(WmvStreamAudio {
             path: Arc::new(path.to_path_buf()),
@@ -4886,6 +4907,7 @@ fn quick_probe_mpeg2_stream_audio(source: &MpegSource, cancel: &AtomicBool) -> R
 
     Ok(Some(MovieAudio {
         samples: Arc::new(Vec::new()),
+        omv_stream: None,
         mpeg_stream: Some(MpegStreamAudio {
             source: source.clone(),
             path: Arc::new(path.to_path_buf()),
@@ -4954,6 +4976,7 @@ fn decode_mpeg2_audio_full_probe_or_static(
         );
         return Ok(Some(MovieAudio {
             samples: Arc::new(Vec::new()),
+            omv_stream: None,
             mpeg_stream: Some(MpegStreamAudio {
                 source: source.clone(),
                 path: Arc::new(path.to_path_buf()),
@@ -5161,6 +5184,7 @@ fn build_mpeg2_audio_timeline(
     let duration_ms = Some(((frames_len as f64) * 1000.0 / sample_rate as f64).round() as u64);
     Ok(Some(MovieAudio {
         samples: Arc::new(samples),
+        omv_stream: None,
         mpeg_stream: None,
         wmv_stream: None,
         channels,
@@ -5355,6 +5379,7 @@ fn decode_omv_audio(tf: &mut siglus_omv_decoder::TheoraFile) -> Result<Option<Mo
 
     Ok(Some(MovieAudio {
         samples: Arc::new(samples_i16),
+        omv_stream: None,
         mpeg_stream: None,
         wmv_stream: None,
         channels: channels_u16,
@@ -6051,6 +6076,7 @@ mod mpeg_video_pts_tests {
         player.mpeg2_streams.insert(path.clone(), stream);
         let audio = super::MovieAudio {
             samples: Arc::new(Vec::new()),
+            omv_stream: None,
             mpeg_stream: None,
             wmv_stream: None,
             channels: 2,
@@ -6234,6 +6260,10 @@ mod omv_loop_rewind_tests {
     fn state() -> OmvStreamState {
         let (_tx, rx) = mpsc::channel::<Result<OmvStreamEvent, String>>();
         OmvStreamState {
+            source: super::OmvSource::acquire(std::path::PathBuf::new()).unwrap(),
+            audio_task: None,
+            audio: None,
+            audio_ready: true,
             rx,
             frames: VecDeque::from([(100, image(100)), (101, image(101))]),
             loop_head_frames: VecDeque::from([(0, image(0)), (1, image(1)), (2, image(2))]),
@@ -6556,6 +6586,7 @@ mod streaming_teardown_tests {
         let mut ctx = crate::runtime::CommandContext::new(file.0.clone());
         let track = MovieAudio {
             samples: Arc::new(vec![0; 48_000]),
+            omv_stream: None,
             mpeg_stream: None,
             wmv_stream: None,
             channels: 2,
