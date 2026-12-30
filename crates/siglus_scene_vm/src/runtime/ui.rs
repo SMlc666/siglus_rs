@@ -7,6 +7,7 @@ use crate::runtime::globals::HashMap;
 use crate::runtime::globals::{EditBoxListState, ScriptRuntimeState, SyscomRuntimeState};
 use crate::text_render::{FontCache, PositionedTextGlyph, TextSpriteLayer, TextStyle};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 #[derive(Debug, Clone, Copy)]
 struct UiRect {
@@ -93,6 +94,78 @@ pub struct MwndGlyphLayerRuntime {
     pub shadow_offset: (i32, i32),
     pub fuchi_offset: (i32, i32),
     pub body_offset: (i32, i32),
+    raster: Option<MwndGlyphRaster>,
+}
+
+/// Exactly the local raster inputs. The glyph position, visible count,
+/// reveal index, sprite animation and window geometry are separate layout
+/// properties, not inputs of render_single_glyph_layer_into (anchor 0,0).
+#[derive(Debug)]
+struct MwndGlyphRasterInput {
+    font_epoch: Arc<()>,
+    ch: char,
+    size_bits: u32,
+    vertical: bool,
+    style: TextStyle,
+}
+
+impl MwndGlyphRasterInput {
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.font_epoch, &other.font_epoch)
+            && self.ch == other.ch
+            && self.size_bits == other.size_bits
+            && self.vertical == other.vertical
+            && self.style == other.style
+    }
+}
+
+#[derive(Debug)]
+struct MwndGlyphLayerProof {
+    handle: ImageHandle,
+    pixels: Weak<crate::assets::RgbaImage>,
+    revision: u64,
+    offset: (i32, i32),
+}
+
+impl MwndGlyphLayerProof {
+    fn capture(
+        images: &crate::image_manager::ImageManager,
+        handle: &ImageHandle,
+        offset: (i32, i32),
+    ) -> Option<Self> {
+        let (pixels, revision) = images.get_entry(handle)?;
+        Some(Self {
+            handle: handle.clone(),
+            pixels: Arc::downgrade(&pixels),
+            revision,
+            offset,
+        })
+    }
+
+    fn matches(
+        &self,
+        images: &crate::image_manager::ImageManager,
+        handle: Option<&ImageHandle>,
+        offset: (i32, i32),
+    ) -> bool {
+        let Some(handle) = handle.filter(|h| *h == &self.handle && offset == self.offset) else {
+            return false;
+        };
+        // get_entry validates exact current ImageManager album ownership.
+        // A script mutation, replacement, another manager or dead backing
+        // is not a proof, even if the same content key can be guessed.
+        images.get_entry(handle).is_some_and(|(pixels, revision)| {
+            revision == self.revision && Weak::ptr_eq(&self.pixels, &Arc::downgrade(&pixels))
+        })
+    }
+}
+
+#[derive(Debug)]
+struct MwndGlyphRaster {
+    input: MwndGlyphRasterInput,
+    shadow: Option<MwndGlyphLayerProof>,
+    fuchi: Option<MwndGlyphLayerProof>,
+    body: Option<MwndGlyphLayerProof>,
 }
 
 #[derive(Debug, Default)]
@@ -2035,10 +2108,16 @@ impl UiRuntime {
         };
         let normalized_font_name = crate::text_render::normalized_font_name(font_name);
         let request_changed = self.font_cache.requested_name() != normalized_font_name.as_str();
+        let prior_font = self.font_cache.raster_epoch().clone();
+        let was_loaded = self.font_cache.is_loaded();
         let _ = self
             .font_cache
             .load_for_project_named(project_dir, font_name);
-        if request_changed {
+        let changed_raster_source = (was_loaded || self.font_cache.is_loaded())
+            && !Arc::ptr_eq(&prior_font, self.font_cache.raster_epoch());
+        // A failed resolution with no font before or after is still the
+        // emergency bitmap fallback, not a new dirty text projection.
+        if request_changed || changed_raster_source {
             // The original clears G_moji_manager when the effective font
             // changes.  This UI path is atlas-like, so invalidate its baked
             // images at the same boundary.
@@ -3733,6 +3812,47 @@ impl UiRuntime {
         }
     }
 
+    fn refresh_owned_glyph_layer(
+        font_cache: &FontCache,
+        images: &mut crate::image_manager::ImageManager,
+        glyph: PositionedTextGlyph,
+        layer: TextSpriteLayer,
+        image: &mut Option<ImageHandle>,
+        offset: &mut (i32, i32),
+        prior: Option<MwndGlyphLayerProof>,
+    ) -> Option<MwndGlyphLayerProof> {
+        let enabled = match layer {
+            TextSpriteLayer::Shadow => glyph.style.shadow,
+            TextSpriteLayer::Fuchi => glyph.style.fuchi,
+            TextSpriteLayer::Body => true,
+        };
+        if !enabled {
+            *image = None;
+            *offset = (0, 0);
+            return None;
+        }
+        if prior
+            .as_ref()
+            .is_some_and(|p| p.matches(images, image.as_ref(), *offset))
+        {
+            return prior;
+        }
+        if let Some(render) =
+            font_cache.render_single_glyph_layer_into(images, image.clone(), glyph, layer)
+        {
+            *offset = (render.offset_x, render.offset_y);
+            let proof = MwndGlyphLayerProof::capture(images, &render.image, *offset);
+            *image = Some(render.image);
+            proof
+        } else {
+            // Missing/failed glyph is deliberately not a cached proof.
+            // The next dirty projection may load the face or valid owner.
+            *image = None;
+            *offset = (0, 0);
+            None
+        }
+    }
+
     fn refresh_projected_glyph_layers(
         font_cache: &crate::text_render::FontCache,
         images: &mut crate::image_manager::ImageManager,
@@ -3748,6 +3868,7 @@ impl UiRuntime {
             let runtime = &mut runtimes[idx];
             let Some(glyph) = glyphs.get(idx).filter(|glyph| glyph.moji_type == 0) else {
                 runtime.source_index = None;
+                runtime.raster = None;
                 runtime.shadow_image = None;
                 runtime.fuchi_image = None;
                 runtime.body_image = None;
@@ -3775,54 +3896,51 @@ impl UiRuntime {
                 },
             };
 
-            if glyph.shadow {
-                if let Some(render) = font_cache.render_single_glyph_layer_into(
+            let input = MwndGlyphRasterInput {
+                font_epoch: font_cache.raster_epoch().clone(),
+                ch: positioned.ch,
+                size_bits: positioned.size.to_bits(),
+                vertical: positioned.vertical,
+                style: positioned.style,
+            };
+            let prior = runtime
+                .raster
+                .take()
+                .filter(|proof| proof.input.matches(&input));
+            let cacheable = prior.is_some() || font_cache.has_raster_glyph(positioned.ch);
+            let (shadow, fuchi, body) =
+                prior.map_or((None, None, None), |p| (p.shadow, p.fuchi, p.body));
+            let raster = MwndGlyphRaster {
+                input,
+                shadow: Self::refresh_owned_glyph_layer(
+                    font_cache,
                     images,
-                    runtime.shadow_image.clone(),
                     positioned,
                     TextSpriteLayer::Shadow,
-                ) {
-                    runtime.shadow_image = Some(render.image);
-                    runtime.shadow_offset = (render.offset_x, render.offset_y);
-                } else {
-                    runtime.shadow_image = None;
-                    runtime.shadow_offset = (0, 0);
-                }
-            } else {
-                runtime.shadow_image = None;
-                runtime.shadow_offset = (0, 0);
-            }
-
-            if glyph.fuchi {
-                if let Some(render) = font_cache.render_single_glyph_layer_into(
+                    &mut runtime.shadow_image,
+                    &mut runtime.shadow_offset,
+                    shadow,
+                ),
+                fuchi: Self::refresh_owned_glyph_layer(
+                    font_cache,
                     images,
-                    runtime.fuchi_image.clone(),
                     positioned,
                     TextSpriteLayer::Fuchi,
-                ) {
-                    runtime.fuchi_image = Some(render.image);
-                    runtime.fuchi_offset = (render.offset_x, render.offset_y);
-                } else {
-                    runtime.fuchi_image = None;
-                    runtime.fuchi_offset = (0, 0);
-                }
-            } else {
-                runtime.fuchi_image = None;
-                runtime.fuchi_offset = (0, 0);
-            }
-
-            if let Some(render) = font_cache.render_single_glyph_layer_into(
-                images,
-                runtime.body_image.clone(),
-                positioned,
-                TextSpriteLayer::Body,
-            ) {
-                runtime.body_image = Some(render.image);
-                runtime.body_offset = (render.offset_x, render.offset_y);
-            } else {
-                runtime.body_image = None;
-                runtime.body_offset = (0, 0);
-            }
+                    &mut runtime.fuchi_image,
+                    &mut runtime.fuchi_offset,
+                    fuchi,
+                ),
+                body: Self::refresh_owned_glyph_layer(
+                    font_cache,
+                    images,
+                    positioned,
+                    TextSpriteLayer::Body,
+                    &mut runtime.body_image,
+                    &mut runtime.body_offset,
+                    body,
+                ),
+            };
+            runtime.raster = cacheable.then_some(raster);
         }
     }
 
@@ -3886,6 +4004,7 @@ impl UiRuntime {
                 self.mwnd.msg.glyph_offset = (0, 0);
                 for runtime in &mut self.mwnd.msg.glyph_layers {
                     runtime.source_index = None;
+                    runtime.raster = None;
                 }
             } else {
                 // C_elm_mwnd_msg::get_sprite_tree appends every character's
@@ -3958,6 +4077,7 @@ impl UiRuntime {
                 );
                 for runtime in &mut self.mwnd.name.glyph_layers {
                     runtime.source_index = None;
+                    runtime.raster = None;
                 }
             } else {
                 Self::refresh_projected_glyph_layers(
@@ -5037,6 +5157,255 @@ impl UiRuntime {
 #[cfg(test)]
 mod projection_dirty_tests {
     use super::*;
+
+    fn authored_raster_glyph() -> MwndGlyphProjection {
+        MwndGlyphProjection {
+            moji_type: 0,
+            code: 'A' as i32,
+            ch: 'A',
+            x: 12,
+            y: 24,
+            size: 28,
+            color: (230, 190, 123),
+            shadow_color: (13, 27, 44),
+            fuchi_color: (56, 12, 198),
+            shadow_mode: 1,
+            shadow: true,
+            fuchi: true,
+            bold: false,
+            reveal_index: 2,
+            ruby: false,
+            appeared: false,
+            emoji_file: None,
+            emoji_font_size: 0,
+            message_button: None,
+        }
+    }
+
+    fn projected_pixels(
+        images: &crate::image_manager::ImageManager,
+        slot: &MwndGlyphLayerRuntime,
+    ) -> (Arc<crate::assets::RgbaImage>, u64, (i32, i32)) {
+        let (pixels, version) = images.get_entry(slot.body_image.as_ref().unwrap()).unwrap();
+        (pixels, version, slot.body_offset)
+    }
+
+    #[test]
+    fn projected_glyph_reveal_reuses_only_exact_immutable_owner() {
+        let mut font = FontCache::new();
+        font.install_host_font(crate::text_render::DEFAULT_FONT_BYTES.to_vec(), 0)
+            .unwrap();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut slots = Vec::new();
+        let mut glyph = authored_raster_glyph();
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut images,
+            &[glyph.clone()],
+            &mut slots,
+            false,
+        );
+        let first = projected_pixels(&images, &slots[0]);
+        let shadow = images
+            .get_entry(slots[0].shadow_image.as_ref().unwrap())
+            .unwrap();
+        let fuchi = images
+            .get_entry(slots[0].fuchi_image.as_ref().unwrap())
+            .unwrap();
+        assert!(slots[0].raster.is_some());
+
+        // Actual source layout/visibility changes cannot churn the already
+        // rasterized shadow/fuchi/body images at their local anchor.
+        glyph.appeared = true;
+        glyph.reveal_index += 1;
+        glyph.x += 91;
+        glyph.y -= 13;
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut images,
+            &[glyph.clone()],
+            &mut slots,
+            false,
+        );
+        let same = projected_pixels(&images, &slots[0]);
+        assert!(Arc::ptr_eq(&first.0, &same.0));
+        assert_eq!((first.1, first.2), (same.1, same.2));
+        for (before, handle) in [
+            (shadow, &slots[0].shadow_image),
+            (fuchi, &slots[0].fuchi_image),
+        ] {
+            let after = images.get_entry(handle.as_ref().unwrap()).unwrap();
+            assert!(Arc::ptr_eq(&before.0, &after.0));
+            assert_eq!(before.1, after.1);
+        }
+
+        // Actual pixel mutation invalidates only the affected layer, even
+        // if the source's glyph key itself has not changed.
+        let mut replacement = (*same.0).clone();
+        replacement.rgba.fill(0);
+        let body = slots[0].body_image.clone().unwrap();
+        images.replace_image(&body, replacement).unwrap();
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut images,
+            &[glyph.clone()],
+            &mut slots,
+            false,
+        );
+        let restored = projected_pixels(&images, &slots[0]);
+        assert!(!Arc::ptr_eq(&restored.0, &first.0));
+        assert_eq!(restored.0.rgba, first.0.rgba);
+        assert_eq!(restored.2, first.2);
+        assert_eq!(restored.1, first.1 + 2);
+
+        // A style, size, codepoint or vertical raster source change must
+        // independently match a newly baked glyph, never retain stale ink.
+        let mut prev = restored;
+        for (ch, size, color, bold, vertical) in [
+            ('A', 28, (3, 200, 7), false, false),
+            ('A', 31, (3, 200, 7), false, false),
+            ('A', 31, (3, 200, 7), true, false),
+            ('B', 31, (3, 200, 7), true, false),
+            ('B', 31, (3, 200, 7), true, true),
+        ] {
+            glyph.ch = ch;
+            glyph.size = size;
+            glyph.color = color;
+            glyph.bold = bold;
+            UiRuntime::refresh_projected_glyph_layers(
+                &font,
+                &mut images,
+                &[glyph.clone()],
+                &mut slots,
+                vertical,
+            );
+            let current = projected_pixels(&images, &slots[0]);
+            assert!(!Arc::ptr_eq(&prev.0, &current.0));
+            assert_eq!(current.1, prev.1 + 1);
+            let mut independent = Vec::new();
+            UiRuntime::refresh_projected_glyph_layers(
+                &font,
+                &mut images,
+                &[glyph.clone()],
+                &mut independent,
+                vertical,
+            );
+            let expected = projected_pixels(&images, &independent[0]);
+            assert_eq!(
+                (
+                    current.0.width,
+                    current.0.height,
+                    &current.0.rgba,
+                    current.2
+                ),
+                (
+                    expected.0.width,
+                    expected.0.height,
+                    &expected.0.rgba,
+                    expected.2
+                )
+            );
+            prev = current;
+        }
+
+        // Even reselecting the same host face is an actual font-owner
+        // replacement; stale raster tokens cannot validate a new epoch.
+        font.install_host_font(crate::text_render::DEFAULT_FONT_BYTES.to_vec(), 0)
+            .unwrap();
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut images,
+            &[glyph.clone()],
+            &mut slots,
+            true,
+        );
+        let renewed = projected_pixels(&images, &slots[0]);
+        assert!(!Arc::ptr_eq(&prev.0, &renewed.0));
+        assert_eq!(renewed.0.rgba, prev.0.rgba);
+
+        // Offset mutation cannot validate an old raster owner either.
+        slots[0].body_offset.0 += 1;
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut images,
+            &[glyph.clone()],
+            &mut slots,
+            true,
+        );
+        let repaired = projected_pixels(&images, &slots[0]);
+        assert_eq!((repaired.2, &repaired.0.rgba), (renewed.2, &renewed.0.rgba));
+        assert_eq!(repaired.1, renewed.1 + 1);
+
+        // A foreign/stale current handle accompanied by a previously valid
+        // proof must be refused, and a failed layer render must retry.
+        let mut other = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut other,
+            &[glyph.clone()],
+            &mut slots,
+            true,
+        );
+        assert!(slots[0].body_image.is_none());
+        assert!(slots[0].raster.as_ref().unwrap().body.is_none());
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut other,
+            &[glyph.clone()],
+            &mut slots,
+            true,
+        );
+        let recovered = projected_pixels(&other, &slots[0]);
+        assert_eq!(recovered.0.rgba, repaired.0.rgba);
+
+        // Disabled layers drop their proof and backing exactly as before.
+        glyph.shadow = false;
+        glyph.fuchi = false;
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut other,
+            &[glyph.clone()],
+            &mut slots,
+            true,
+        );
+        assert!(slots[0].shadow_image.is_none() && slots[0].fuchi_image.is_none());
+        assert!(slots[0].raster.as_ref().unwrap().shadow.is_none());
+        assert!(slots[0].raster.as_ref().unwrap().fuchi.is_none());
+        glyph.shadow = true;
+        glyph.fuchi = true;
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut other,
+            &[glyph.clone()],
+            &mut slots,
+            true,
+        );
+        assert!(slots[0].shadow_image.is_some() && slots[0].fuchi_image.is_some());
+        UiRuntime::refresh_projected_glyph_layers(&font, &mut other, &[], &mut slots, true);
+        assert!(slots[0].raster.is_none() && slots[0].body_image.is_none());
+
+        // Missing actual glyph and no-font fallback pixels are never
+        // cached as a valid face proof.
+        glyph.ch = char::from_u32(0x10ffff).unwrap();
+        UiRuntime::refresh_projected_glyph_layers(
+            &font,
+            &mut other,
+            &[glyph.clone()],
+            &mut slots,
+            true,
+        );
+        assert!(slots[0].raster.is_none());
+        glyph.ch = 'A';
+        let no_font = FontCache::new();
+        UiRuntime::refresh_projected_glyph_layers(
+            &no_font,
+            &mut other,
+            &[glyph],
+            &mut slots,
+            false,
+        );
+        assert!(slots[0].raster.is_none() && slots[0].body_image.is_some());
+    }
 
     #[test]
     fn cropped_waku_and_filter_share_intrinsic_geometry_and_animation_origin() {

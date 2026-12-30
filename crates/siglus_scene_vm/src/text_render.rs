@@ -10,7 +10,7 @@ use crate::image_manager::{ImageHandle, ImageManager};
 use ab_glyph::{Font, FontArc, FontRef, PxScale, ScaleFont, point};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static MISSING_CONFIGURED_FONTS_LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
@@ -76,7 +76,7 @@ pub fn font_shadow_mode_flags(mode: i64) -> (bool, bool) {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextStyle {
     pub color: (u8, u8, u8),
     pub shadow_color: (u8, u8, u8),
@@ -160,6 +160,9 @@ pub struct FontCache {
     fallback_files: OnceLock<Vec<FallbackFontFile>>,
     glyph_fallbacks: Mutex<std::collections::HashMap<char, Option<(usize, usize)>>>,
     raster_cache: Mutex<std::collections::HashMap<(char, u32), RasterGlyph>>,
+    /// Owner-local identity of the selected raster source and its fallback
+    /// context. Retired tokens held by baked glyphs cannot ABA on a new face.
+    raster_epoch: Arc<()>,
 }
 
 #[derive(Debug)]
@@ -299,7 +302,25 @@ impl FontCache {
             fallback_files: OnceLock::new(),
             glyph_fallbacks: Mutex::new(std::collections::HashMap::new()),
             raster_cache: Mutex::new(std::collections::HashMap::new()),
+            raster_epoch: Arc::new(()),
         }
+    }
+
+    pub(crate) fn raster_epoch(&self) -> &Arc<()> {
+        &self.raster_epoch
+    }
+
+    /// A successful owner-local raster can be reused within its font epoch
+    /// only when the actual resolved primary/fallback face has this scalar.
+    /// A missing glyph or emergency bitmap fallback is not a cache proof.
+    pub(crate) fn has_raster_glyph(&self, ch: char) -> bool {
+        self.resolved_fonts()
+            .is_some_and(|fonts| fonts.for_char(ch).glyph_id(ch).0 != 0)
+    }
+
+    fn invalidate_rasters(&mut self) {
+        self.raster_cache = Mutex::default();
+        self.raster_epoch = Arc::new(());
     }
 
     pub fn layout_profile(&self) -> crate::text_layout::TextLayoutProfile {
@@ -373,7 +394,7 @@ impl FontCache {
             self.resolved.clear();
             self.fallback_files = OnceLock::new();
             self.glyph_fallbacks = Mutex::new(std::collections::HashMap::new());
-            self.raster_cache = Mutex::new(std::collections::HashMap::new());
+            self.invalidate_rasters();
             self.project_dir = Some(project_dir.to_path_buf());
         }
         let normalized = normalize_font_name_for_match(requested_name.trim_start_matches('@'));
@@ -384,9 +405,7 @@ impl FontCache {
         // Raster keys contain only the scalar and size, so they belong to
         // the previously selected face. Keep resolved font files and fallback
         // lookups; only the rasterized outlines need to change with the face.
-        if let Ok(rasters) = self.raster_cache.get_mut() {
-            rasters.clear();
-        }
+        self.invalidate_rasters();
 
         if let Some((font, path, face, em_ascent_ratio)) = self.resolved.get(&normalized) {
             self.font = Some(font.clone());
@@ -652,6 +671,7 @@ impl FontCache {
         let face = ab_glyph::FontVec::try_from_vec_and_index(bytes, index)
             .map_err(|_| anyhow::anyhow!("invalid host font face {index}"))?;
         self.resolved.clear();
+        self.invalidate_rasters();
         self.font = Some(FontArc::new(face));
         self.loaded_from = None;
         self.loaded_face_index = index;
@@ -663,6 +683,7 @@ impl FontCache {
     fn install_font_face(&mut self, path: &Path, data: &'static [u8], face_index: u32) -> bool {
         match FontRef::try_from_slice_and_index(data, face_index) {
             Ok(font) => {
+                self.invalidate_rasters();
                 self.font = Some(FontArc::from(font));
                 self.loaded_from = Some(path.to_path_buf());
                 self.loaded_face_index = face_index;
@@ -710,6 +731,7 @@ impl FontCache {
         // heap (a copy was 7.5 MiB, repeated on every font switch).
         match FontRef::try_from_slice(bytes) {
             Ok(font) => {
+                self.invalidate_rasters();
                 self.font = Some(FontArc::from(font));
                 let source =
                     embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap_or("embedded:default-font");
@@ -3106,6 +3128,41 @@ mod unicode_layout_tests {
 mod fallback_tests {
     use super::*;
 
+    #[test]
+    fn raster_epoch_tracks_actual_font_project_and_host_replacement() {
+        let a = FontProject::new();
+        let b = FontProject::new();
+        a.write("font", "epoch-a.ttf", DEFAULT_FONT_BYTES);
+        b.write("font", "epoch-b.ttf", DEFAULT_FONT_BYTES);
+        let mut font = FontCache::new();
+        assert!(!font.has_raster_glyph('A'));
+        assert!(font.load_for_project_named(&a.0, "epoch-a"));
+        let initial = font.raster_epoch().clone();
+        assert!(font.has_raster_glyph('A'));
+        let _ = rasterize_ab_glyph(font.resolved_fonts().unwrap(), 'A', 24.0);
+        assert!(!font.raster_cache.lock().unwrap().is_empty());
+        assert!(font.load_for_project_named(&a.0, "epoch-a"));
+        assert!(Arc::ptr_eq(&initial, font.raster_epoch()));
+        assert!(font.load_for_project_named(&b.0, "epoch-b"));
+        assert!(!Arc::ptr_eq(&initial, font.raster_epoch()));
+        assert!(font.raster_cache.lock().unwrap().is_empty());
+        let project = font.raster_epoch().clone();
+        let _ = rasterize_ab_glyph(font.resolved_fonts().unwrap(), 'A', 24.0);
+        font.install_host_font(primary_font_bytes_with_a_outline('A'), 0)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&project, font.raster_epoch()));
+        assert!(font.raster_cache.lock().unwrap().is_empty());
+        let host = font.raster_epoch().clone();
+        let old_a = rasterize_ab_glyph(font.resolved_fonts().unwrap(), 'A', 24.0);
+        font.install_host_font(primary_font_bytes_with_a_outline('B'), 0)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&host, font.raster_epoch()));
+        let new_a = rasterize_ab_glyph(font.resolved_fonts().unwrap(), 'A', 24.0);
+        assert_ne!(old_a.bitmap, new_a.bitmap);
+        // Omitted or emergency fallback glyphs cannot certify reuse.
+        assert!(!font.has_raster_glyph('\u{10ffff}'));
+    }
+
     struct FontProject(PathBuf);
 
     impl FontProject {
@@ -3347,8 +3404,10 @@ mod fallback_tests {
         let fallback_path = first.write("dat", "bundled.ttf", DEFAULT_FONT_BYTES);
         let mut cache = FontCache::new();
         assert!(cache.load_for_project_named(&first.0, ""));
+        let fallback_epoch = cache.raster_epoch().clone();
         assert_eq!(cache.loaded_from(), Some(primary_path.as_path()));
         assert_eq!(cache.font.as_ref().unwrap().glyph_id('中').0, 0);
+        assert!(cache.has_raster_glyph('中'));
         let fonts = cache.resolved_fonts().unwrap();
         assert!(std::ptr::eq(fonts.for_char('A'), fonts.primary));
         assert_ne!(fonts.for_char('中').glyph_id('中').0, 0);
@@ -3366,6 +3425,7 @@ mod fallback_tests {
         let second = FontProject::new();
         let second_path = second.write("dat", "bundled.ttf", DEFAULT_FONT_BYTES);
         assert!(cache.load_for_project_named(&second.0, ""));
+        assert!(!Arc::ptr_eq(&fallback_epoch, cache.raster_epoch()));
         assert_eq!(cache.loaded_from(), Some(second_path.as_path()));
         assert!(cache.fallback_files.get().is_none());
         assert!(cache.glyph_fallbacks.lock().unwrap().is_empty());
