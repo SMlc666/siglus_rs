@@ -6,7 +6,7 @@ use siglus_assets::gameexe::GameexeConfig;
 fn context(config: &str) -> CommandContext {
     let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-test-empty"));
     ctx.tables.gameexe = Some(GameexeConfig::from_text(config));
-    ctx.apply_gameexe_runtime_defaults();
+    ctx.initialize_gameexe_runtime();
     ctx
 }
 

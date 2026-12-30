@@ -4014,6 +4014,7 @@ mod explosion_blur_wipe_tests {
         current_rgba: &[u8],
         next_rgba: &[u8],
         wipe: &WipeRenderPlan,
+        logical_extent: [f32; 2],
     ) -> Vec<u8> {
         let size = wgpu::Extent3d {
             width: 64,
@@ -4064,7 +4065,7 @@ mod explosion_blur_wipe_tests {
             ..Default::default()
         });
 
-        let uniform = wipe_uniform(wipe, 1920.0, 1080.0);
+        let uniform = wipe_uniform(wipe, logical_extent[0], logical_extent[1]);
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("test-wipe-uniform"),
             contents: bytemuck::bytes_of(&uniform),
@@ -4268,6 +4269,7 @@ mod explosion_blur_wipe_tests {
             &current_rgba,
             &next_rgba,
             &make_plan(241, opt_241.clone(), 0.0),
+            [1920.0, 1080.0],
         );
         assert_eq!(px(&out_241_start, 8, 8), [255, 0, 0, 255]);
 
@@ -4279,6 +4281,7 @@ mod explosion_blur_wipe_tests {
             &current_rgba,
             &next_rgba,
             &make_plan(241, opt_241.clone(), 1.0),
+            [1920.0, 1080.0],
         );
         assert_eq!(px(&out_241_end, 8, 8), [40, 40, 40, 255]);
 
@@ -4290,6 +4293,7 @@ mod explosion_blur_wipe_tests {
             &current_rgba,
             &next_rgba,
             &make_plan(241, opt_241, 0.5),
+            [1920.0, 1080.0],
         );
         let mid_tl = px(&out_241_mid, 8, 8);
         // At p=0.5, tr=0.5 over NEW (40,40,40): must NOT overshoot to opposite Blue corner.
@@ -4313,6 +4317,7 @@ mod explosion_blur_wipe_tests {
             &current_rgba,
             &next_rgba,
             &make_plan(240, opt_240.clone(), 0.0),
+            [1920.0, 1080.0],
         );
         assert_eq!(px(&out_240_start, 8, 8), [255, 0, 0, 255]);
 
@@ -4324,6 +4329,7 @@ mod explosion_blur_wipe_tests {
             &current_rgba,
             &next_rgba,
             &make_plan(240, opt_240.clone(), 1.0),
+            [1920.0, 1080.0],
         );
         assert_eq!(px(&out_240_end, 8, 8), [40, 40, 40, 255]);
 
@@ -4335,6 +4341,7 @@ mod explosion_blur_wipe_tests {
             &current_rgba,
             &next_rgba,
             &make_plan(240, opt_240, 0.5),
+            [1920.0, 1080.0],
         );
         // Pixel (23,23) is 1 texel outside the [24..40) center box; at coeff=50,
         // taps 6 and 8 (weights 0.14 + 0.06 = 0.20) pull into [24..40) on BOTH
@@ -4359,6 +4366,7 @@ mod explosion_blur_wipe_tests {
             &current_rgba,
             &next_rgba,
             &make_plan(241, opt_241_neg, 0.5),
+            [1920.0, 1080.0],
         );
         let neg_inside = px(&out_241_neg, 25, 25);
         assert!(
@@ -4385,6 +4393,10 @@ mod explosion_blur_wipe_tests {
             }
         }
 
+        // Moving-rectangle coverage is defined in logical pixel centers, so
+        // its actual 64x64 raster viewport must use a 64x64 logical extent.
+        // The earlier synthetic explosion controls intentionally use a scaled
+        // normalized texture to represent their 1920x1080 effect parameters.
         // Type 200 (slide in from top, Op1=2 expand NEW, Op2=2 shrink OLD):
         // top half must be NEW (Green), bottom half must be OLD (Red) with no black gap.
         let out_200 = render_wipe_64(
@@ -4395,9 +4407,17 @@ mod explosion_blur_wipe_tests {
             &solid_new,
             &solid_old,
             &make_plan(200, vec![0, 2, 2], 0.5),
+            [64.0, 64.0],
         );
         assert_eq!(px(&out_200, 32, 16), [0, 220, 0, 255]);
         assert_eq!(px(&out_200, 32, 48), [240, 0, 0, 255]);
+        // Independent exact expected colors on the actual 64x64 viewport.
+        for y in 0..64 {
+            for x in 0..64 {
+                let expected = if y < 32 { [0, 220, 0, 255] } else { [240, 0, 0, 255] };
+                assert_eq!(px(&out_200, x, y), expected, "type 200 at ({x},{y})");
+            }
+        }
 
         // Type 210 (NEW expands from center over OLD): center=NEW, corner=OLD.
         let out_210 = render_wipe_64(
@@ -4408,9 +4428,17 @@ mod explosion_blur_wipe_tests {
             &solid_new,
             &solid_old,
             &make_plan(210, vec![0, 0], 0.5),
+            [64.0, 64.0],
         );
         assert_eq!(px(&out_210, 32, 32), [0, 220, 0, 255]);
         assert_eq!(px(&out_210, 4, 4), [240, 0, 0, 255]);
+        // Independent exact expected colors on the actual 64x64 viewport.
+        for y in 0..64 {
+            for x in 0..64 {
+                let expected = if (16..48).contains(&x) && (16..48).contains(&y) { [0, 220, 0, 255] } else { [240, 0, 0, 255] };
+                assert_eq!(px(&out_210, x, y), expected, "type 210 at ({x},{y})");
+            }
+        }
 
         // Type 211 (OLD shrinks toward center over NEW): center=OLD, corner=NEW.
         let out_211 = render_wipe_64(
@@ -4421,9 +4449,17 @@ mod explosion_blur_wipe_tests {
             &solid_new,
             &solid_old,
             &make_plan(211, vec![0, 0], 0.5),
+            [64.0, 64.0],
         );
         assert_eq!(px(&out_211, 32, 32), [240, 0, 0, 255]);
         assert_eq!(px(&out_211, 4, 4), [0, 220, 0, 255]);
+        // Independent exact expected colors on the actual 64x64 viewport.
+        for y in 0..64 {
+            for x in 0..64 {
+                let expected = if (16..48).contains(&x) && (16..48).contains(&y) { [240, 0, 0, 255] } else { [0, 220, 0, 255] };
+                assert_eq!(px(&out_211, x, y), expected, "type 211 at ({x},{y})");
+            }
+        }
 
         // Type 212 (OLD zooms in for p < 0.5, NEW zooms out for p >= 0.5).
         let out_212_first = render_wipe_64(
@@ -4434,6 +4470,7 @@ mod explosion_blur_wipe_tests {
             &solid_new,
             &solid_old,
             &make_plan(212, vec![5], 0.49),
+            [1920.0, 1080.0],
         );
         assert_eq!(px(&out_212_first, 32, 32), [240, 0, 0, 255]);
         let out_212_second = render_wipe_64(
@@ -4444,6 +4481,7 @@ mod explosion_blur_wipe_tests {
             &solid_new,
             &solid_old,
             &make_plan(212, vec![5], 0.51),
+            [1920.0, 1080.0],
         );
         assert_eq!(px(&out_212_second, 32, 32), [0, 220, 0, 255]);
 
@@ -4456,6 +4494,7 @@ mod explosion_blur_wipe_tests {
             &solid_new,
             &solid_old,
             &make_plan(231, vec![0, 0], 0.5),
+            [1920.0, 1080.0],
         );
         let mid_231 = px(&out_231_in, 32, 32);
         assert!(
@@ -4486,6 +4525,7 @@ mod explosion_blur_wipe_tests {
             &split_new,
             &solid_old,
             &make_plan(221, vec![0, 8, 4, 2, 0], 0.5),
+            [1920.0, 1080.0],
         );
         // Orthogonal horizontal displacement must produce differing colors down the seam column x=31.
         let seam_colors: std::collections::HashSet<[u8; 4]> =
