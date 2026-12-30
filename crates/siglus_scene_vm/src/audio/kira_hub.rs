@@ -72,18 +72,62 @@ pub enum TrackKind {
     Mov,
 }
 
-// A streaming handle must stay owned after an ordinary stop until the mixer
-// actually reaches Stopped. Reaping is part of existing producer calls, not
-// a new clock or audio callback. On producer teardown, unfinished fades are
-// stopped immediately so the pull backend can drain their commands.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
-pub(crate) struct RetiredStreams<E: Send + 'static> {
-    handles: Vec<StreamingSoundHandle<E>>,
+// Script CHECK/WAIT and the actual pull-driven mixer have different clocks.
+// READY must be silent from the very first sample; the default Kira tween
+// fades for ten milliseconds even when a sound has never started.
+pub(crate) fn immediate_tween() -> Tween {
+    Tween {
+        duration: std::time::Duration::ZERO,
+        ..Tween::default()
+    }
+}
+
+pub(crate) fn playback_has_mixer_work(
+    state: kira::sound::PlaybackState,
+    command_pending: bool,
+) -> bool {
+    use kira::sound::PlaybackState;
+    match state {
+        PlaybackState::Playing | PlaybackState::Pausing | PlaybackState::Stopping => true,
+        PlaybackState::Paused => command_pending,
+        PlaybackState::Stopped => false,
+    }
+}
+
+// Retain a stopped/replaced script owner until the actual mixer has retired
+// its voice. Both static and streaming handles can own an audible taper;
+// streaming additionally retains decoder resources. Do not spend script time
+// to simulate mixer completion. All categories share this lifecycle.
+pub(crate) trait MixerRetainedHandle {
+    fn mixer_state(&self) -> kira::sound::PlaybackState;
+    fn mixer_stop_immediately(&mut self);
+}
+
+impl MixerRetainedHandle for StaticSoundHandle {
+    fn mixer_state(&self) -> kira::sound::PlaybackState {
+        self.state()
+    }
+    fn mixer_stop_immediately(&mut self) {
+        self.stop(immediate_tween());
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<E: Send + 'static> Default for RetiredStreams<E> {
+impl<E: Send + 'static> MixerRetainedHandle for StreamingSoundHandle<E> {
+    fn mixer_state(&self) -> kira::sound::PlaybackState {
+        self.state()
+    }
+    fn mixer_stop_immediately(&mut self) {
+        stop_stream_immediately(self);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RetiredHandles<H: MixerRetainedHandle> {
+    handles: Vec<H>,
+}
+
+impl<H: MixerRetainedHandle> Default for RetiredHandles<H> {
     fn default() -> Self {
         Self {
             handles: Vec::new(),
@@ -91,41 +135,38 @@ impl<E: Send + 'static> Default for RetiredStreams<E> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl<E: Send + 'static> RetiredStreams<E> {
-    pub(crate) fn hold(&mut self, handle: StreamingSoundHandle<E>) {
+impl<H: MixerRetainedHandle> RetiredHandles<H> {
+    pub(crate) fn hold(&mut self, handle: H) {
         self.reap();
-        if handle.state() != kira::sound::PlaybackState::Stopped {
+        if handle.mixer_state() != kira::sound::PlaybackState::Stopped {
             self.handles.push(handle);
         }
     }
-
     pub(crate) fn reap(&mut self) {
         self.handles
-            .retain(|handle| handle.state() != kira::sound::PlaybackState::Stopped);
+            .retain(|handle| handle.mixer_state() != kira::sound::PlaybackState::Stopped);
     }
-
     pub(crate) fn has_pending_work(&mut self) -> bool {
         self.reap();
         !self.handles.is_empty()
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn stop_stream_immediately<E: Send + 'static>(handle: &mut StreamingSoundHandle<E>) {
-    handle.stop(Tween {
-        duration: std::time::Duration::ZERO,
-        ..Tween::default()
-    });
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<E: Send + 'static> Drop for RetiredStreams<E> {
+impl<H: MixerRetainedHandle> Drop for RetiredHandles<H> {
     fn drop(&mut self) {
         for handle in &mut self.handles {
-            stop_stream_immediately(handle);
+            handle.mixer_stop_immediately();
         }
     }
+}
+
+pub(crate) type RetiredStatic = RetiredHandles<StaticSoundHandle>;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type RetiredStreams<E> = RetiredHandles<StreamingSoundHandle<E>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stop_stream_immediately<E: Send + 'static>(handle: &mut StreamingSoundHandle<E>) {
+    handle.stop(immediate_tween());
 }
 
 /// Shared Kira backend.

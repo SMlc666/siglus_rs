@@ -1,7 +1,7 @@
 use crate::platform_time::{Duration, Instant};
-use std::collections::{HashMap, VecDeque};
 #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
 use game_network::fs;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(any(feature = "nfs", feature = "smb", feature = "host-storage")))]
 use std::fs;
 use std::io::Cursor;
@@ -36,6 +36,14 @@ enum SlotHandle {
 }
 
 impl SlotHandle {
+    fn state(&self) -> kira::sound::PlaybackState {
+        match self {
+            Self::Static(handle) => handle.state(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.state(),
+        }
+    }
+
     fn set_volume(&mut self, volume: Volume, tween: Tween) {
         match self {
             Self::Static(handle) => handle.set_volume(volume, tween),
@@ -79,9 +87,10 @@ enum SlotSound {
 use crate::audio::bgm::{
     KoeSource, decode_bgm_to_wav_bytes, decode_ovk_entry_by_no_to_wav_bytes, resolve_koe_source,
 };
-use crate::audio::{AudioHub, TrackKind};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::audio::kira_hub::{RetiredStreams, stop_stream_immediately};
+use crate::audio::kira_hub::RetiredStreams;
+use crate::audio::kira_hub::{RetiredStatic, immediate_tween, playback_has_mixer_work};
+use crate::audio::{AudioHub, TrackKind};
 
 fn decode_koe_no_for_project(project_dir: &Path, koe_no: i64) -> Result<Vec<u8>> {
     let resolved = resolve_koe_source(project_dir, koe_no)?;
@@ -172,6 +181,7 @@ pub(crate) fn wav_duration_ms(wav: &[u8]) -> Option<u64> {
 #[derive(Debug)]
 struct Slot {
     handle: Option<SlotHandle>,
+    retired_static: RetiredStatic,
     #[cfg(not(target_arch = "wasm32"))]
     retired_streams: RetiredStreams<kira::sound::FromFileError>,
     /// Logical end time for non-looping playback. This remains available when
@@ -202,6 +212,7 @@ impl Default for Slot {
     fn default() -> Self {
         Self {
             handle: None,
+            retired_static: RetiredStatic::default(),
             #[cfg(not(target_arch = "wasm32"))]
             retired_streams: RetiredStreams::default(),
             until: None,
@@ -237,13 +248,15 @@ impl Slot {
     }
 
     fn clear(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(SlotHandle::Streaming(handle)) = self.handle.take() {
-            // The slot's script state can finish before Kira's sound does.
-            // Preserve its existing fade/EOF, but retain teardown authority.
-            self.retired_streams.hold(handle);
+        if let Some(handle) = self.handle.take() {
+            // Script STOP/EOF can retire the slot before the pull-driven
+            // mixer reaches the actual fade/EOF. Preserve that same sound.
+            match handle {
+                SlotHandle::Static(handle) => self.retired_static.hold(handle),
+                #[cfg(not(target_arch = "wasm32"))]
+                SlotHandle::Streaming(handle) => self.retired_streams.hold(handle),
+            }
         }
-        self.handle = None;
         self.until = None;
         self.duration_ms = None;
         self.looping = false;
@@ -307,6 +320,7 @@ impl Slot {
     }
 
     fn tick(&mut self) {
+        self.retired_static.reap();
         #[cfg(not(target_arch = "wasm32"))]
         self.retired_streams.reap();
         let now = Instant::now();
@@ -326,6 +340,24 @@ impl Slot {
         {
             self.clear();
         }
+    }
+
+    fn has_audio_work(&mut self) -> bool {
+        self.tick();
+        // A paused handle can still have a queued RESUME or STOP; an
+        // established READY/PAUSE without such a command needs no PCM.
+        let command_pending = self.fade_until.is_some()
+            || (!self.ready_only && self.paused_at.is_none() && self.resume_at.is_none());
+        let current = self
+            .handle
+            .as_ref()
+            .is_some_and(|h| playback_has_mixer_work(h.state(), command_pending));
+        let static_work = self.retired_static.has_pending_work();
+        #[cfg(not(target_arch = "wasm32"))]
+        let streaming_work = self.retired_streams.has_pending_work();
+        #[cfg(target_arch = "wasm32")]
+        let streaming_work = false;
+        current || static_work || streaming_work
     }
 
     fn is_playing(&mut self) -> bool {
@@ -367,13 +399,12 @@ impl Slot {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Some(SlotHandle::Streaming(handle)) = self.handle.as_mut() {
-            stop_stream_immediately(handle);
+        if let Some(handle) = self.handle.as_mut() {
+            handle.stop(immediate_tween());
         }
-        // RetiredStreams also stops its outstanding handles on drop.
+        // Shared retired handles also stop their outstanding voices on drop.
     }
 }
 
@@ -429,6 +460,16 @@ impl SfxEngine {
         self.volume_raw = volume_raw;
         audio.set_track_volume_raw_fade(self.track_kind, volume_raw, fade_ms);
         Ok(())
+    }
+
+    /// Actual mixer work, independently of script CHECK/WAIT. Reap every
+    /// slot even when a sibling is already active.
+    pub fn has_audio_work(&mut self) -> bool {
+        let mut active = false;
+        for slot in &mut self.slots {
+            active |= slot.has_audio_work();
+        }
+        active
     }
 
     pub fn is_playing_any(&mut self) -> bool {
@@ -717,6 +758,11 @@ impl SfxEngine {
         if let Some(sound) = sound.filter(|_| audio.is_enabled()) {
             let mut new_handle = match sound {
                 SlotSound::Static(mut data) => {
+                    // Start a prepared voice with literal zero gain, before
+                    // the mixer can consume even its first interpolated frame.
+                    if ready_only {
+                        data = data.volume(Volume::Amplitude(0.0));
+                    }
                     if loop_flag {
                         data = data.loop_region(0.0..);
                     }
@@ -724,6 +770,11 @@ impl SfxEngine {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 SlotSound::Streaming(mut data) => {
+                    // Start a prepared voice with literal zero gain, before
+                    // the mixer can consume even its first interpolated frame.
+                    if ready_only {
+                        data = data.volume(Volume::Amplitude(0.0));
+                    }
                     if loop_flag {
                         data = data.loop_region(0.0..);
                     }
@@ -732,8 +783,7 @@ impl SfxEngine {
             };
             let amplitude = self.slots[slot].amplitude();
             if ready_only {
-                new_handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
-                new_handle.pause(Tween::default());
+                new_handle.pause(immediate_tween());
             } else if fade_in_ms > 0 {
                 new_handle.set_volume(Volume::Amplitude(0.0), Tween::default());
                 new_handle.set_volume(Volume::Amplitude(amplitude), Slot::tween_for_ms(fade_in_ms));
@@ -816,7 +866,9 @@ impl SfxEngine {
         };
         s.volume_raw = volume_raw;
         let amplitude = s.amplitude();
-        if let Some(handle) = &mut s.handle {
+        if !s.ready_only
+            && let Some(handle) = &mut s.handle
+        {
             handle.set_volume(
                 Volume::Amplitude(amplitude),
                 Slot::tween_for_ms(fade_ms.max(0)),
@@ -834,7 +886,9 @@ impl SfxEngine {
         }
         s.system_volume_raw = volume_raw;
         let amplitude = s.amplitude();
-        if let Some(handle) = &mut s.handle {
+        if !s.ready_only
+            && let Some(handle) = &mut s.handle
+        {
             handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
         }
         Ok(())
@@ -1101,6 +1155,10 @@ impl PcmEngine {
 
     pub fn needs_tick(&self) -> bool {
         self.inner.needs_tick()
+    }
+
+    pub fn has_audio_work(&mut self) -> bool {
+        self.inner.has_audio_work()
     }
 
     pub fn is_playing_any(&mut self) -> bool {
@@ -1433,6 +1491,10 @@ impl KoeEngine {
         self.inner.stop_slot(0, fade_time_ms)
     }
 
+    pub fn has_audio_work(&mut self) -> bool {
+        self.inner.has_audio_work()
+    }
+
     pub fn is_playing_any(&mut self) -> bool {
         self.pending_decode.is_some() || self.inner.is_playing_any()
     }
@@ -1574,6 +1636,10 @@ impl SeEngine {
 
     pub fn stop_slot(&mut self, slot: usize, fade_time_ms: Option<i64>) -> Result<()> {
         self.inner.stop_slot(slot, fade_time_ms)
+    }
+
+    pub fn has_audio_work(&mut self) -> bool {
+        self.inner.has_audio_work()
     }
 
     pub fn is_playing_any(&mut self) -> bool {

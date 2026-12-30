@@ -28,6 +28,7 @@ use kira::sound::streaming::{
 
 use crate::assets::RgbaImage;
 use crate::audio::{AudioHub, TrackKind};
+use crate::audio::kira_hub::RetiredStatic;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::audio::kira_hub::{RetiredStreams, stop_stream_immediately};
 
@@ -392,7 +393,7 @@ pub struct MovieManager {
     wmv_streams: HashMap<PathBuf, WmvStreamState>,
     omv_streams: HashMap<PathBuf, OmvStreamState>,
     playbacks: HashMap<u64, MoviePlayback>,
-    retired_static: Vec<StaticSoundHandle>,
+    retired_static: RetiredStatic,
     #[cfg(not(target_arch = "wasm32"))]
     retired_streams: RetiredStreams<anyhow::Error>,
     next_playback_id: u64,
@@ -585,7 +586,7 @@ impl MovieManager {
             wmv_streams: HashMap::new(),
             omv_streams: HashMap::new(),
             playbacks: HashMap::new(),
-            retired_static: Vec::new(),
+            retired_static: RetiredStatic::default(),
             #[cfg(not(target_arch = "wasm32"))]
             retired_streams: RetiredStreams::default(),
             next_playback_id: 1,
@@ -1501,7 +1502,7 @@ impl MovieManager {
     ) -> Result<u64> {
         #[cfg(target_os = "horizon")]
         crate::switch_host::report_switch_marker(b"siglus_switch: movie audio start begin\n\0");
-        self.retired_static.retain(|handle| handle.state() != PlaybackState::Stopped);
+        self.retired_static.reap();
         #[cfg(not(target_arch = "wasm32"))]
         self.retired_streams.reap();
         let local_offset_ms = offset_ms.saturating_sub(track.start_ms);
@@ -1598,12 +1599,7 @@ impl MovieManager {
         if let Some(mut p) = self.playbacks.remove(&id) {
             p.stop();
             match p.handle {
-                MoviePlaybackHandle::Static(handle) => {
-                    self.retired_static.retain(|handle| handle.state() != PlaybackState::Stopped);
-                    if handle.state() != PlaybackState::Stopped {
-                        self.retired_static.push(handle);
-                    }
-                }
+                MoviePlaybackHandle::Static(handle) => self.retired_static.hold(handle),
                 #[cfg(not(target_arch = "wasm32"))]
                 MoviePlaybackHandle::Streaming(handle) => self.retired_streams.hold(handle),
             }
@@ -1616,12 +1612,12 @@ impl MovieManager {
     /// until that same mixer has processed their stop, not until script time.
     /// A video-only movie never creates a handle and cannot activate this.
     pub fn has_audio_work(&mut self) -> bool {
-        self.retired_static.retain(|handle| handle.state() != PlaybackState::Stopped);
+        let retired_static = self.retired_static.has_pending_work();
         #[cfg(not(target_arch = "wasm32"))]
         let retired_streaming = self.retired_streams.has_pending_work();
         #[cfg(target_arch = "wasm32")]
         let retired_streaming = false;
-        retired_streaming || !self.retired_static.is_empty()
+        retired_streaming || retired_static
             || self.playbacks.values().any(|playback| playback.state() != PlaybackState::Stopped)
     }
 
