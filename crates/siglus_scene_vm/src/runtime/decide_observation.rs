@@ -570,6 +570,69 @@ mod tests {
         assert!(ctx.globals.system.messagebox_modal.is_none());
         assert_eq!(ctx.on_key_up_observed(input::VmKey::Enter), None);
         assert_eq!(ctx.observe_decide_wait(), Some(wait));
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        assert_eq!(
+            ctx.on_key_up_observed(input::VmKey::Enter),
+            Some(DecidedWait {
+                generation: wait.generation,
+                action: DecideAction::Enter,
+            })
+        );
+    }
+
+    #[test]
+    fn hidden_window_key_release_consumes_without_receipt_then_fresh_enter_decides() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        ctx.wait_for_keylist_decide(true);
+        let wait = ctx.observe_decide_wait().unwrap();
+        ctx.globals.syscom.hide_mwnd.onoff = true;
+        assert_eq!(ctx.observe_decide_wait(), None);
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        assert_eq!(ctx.on_key_up_observed(input::VmKey::Enter), None);
+        assert!(!ctx.globals.syscom.hide_mwnd.onoff);
+        assert!(!ctx.input.vk_up_stock(0x0d));
+        assert!(!ctx.input.vk_down_up_stock(0x0d));
+        assert_eq!(ctx.observe_decide_wait(), Some(wait));
+        ctx.on_key_down_observed(input::VmKey::Enter, false);
+        assert_eq!(
+            ctx.on_key_up_observed(input::VmKey::Enter),
+            Some(DecidedWait {
+                generation: wait.generation,
+                action: DecideAction::Enter,
+            })
+        );
+        assert_eq!(ctx.observe_decide_wait(), None);
+    }
+
+    #[test]
+    fn hidden_window_pointer_release_consumes_without_receipt_then_fresh_click_decides() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        ctx.wait_for_keylist_decide(true);
+        let form = ctx.active_button_stage_form_id().unwrap();
+        ctx.globals.stage_forms.entry(form).or_default();
+        let wait = ctx.observe_decide_wait().unwrap();
+        assert!(wait.primary_pointer);
+        ctx.on_mouse_move(16, 16);
+        ctx.globals.syscom.hide_mwnd.onoff = true;
+        assert_eq!(ctx.observe_decide_wait(), None);
+        ctx.on_mouse_down_observed(input::VmMouseButton::Left, true);
+        assert!(
+            ctx.on_pointer_up_observed(input::VmMouseButton::Left, true)
+                .is_none()
+        );
+        assert!(!ctx.globals.syscom.hide_mwnd.onoff);
+        assert!(!ctx.input.vk_up_stock(0x01));
+        assert!(!ctx.input.vk_down_up_stock(0x01));
+        assert_eq!(ctx.observe_decide_wait(), Some(wait));
+        ctx.on_mouse_down_observed(input::VmMouseButton::Left, true);
+        assert_eq!(
+            ctx.on_mouse_up_observed(input::VmMouseButton::Left, true),
+            Some(DecidedWait {
+                generation: wait.generation,
+                action: DecideAction::PrimaryPointer,
+            })
+        );
+        assert_eq!(ctx.observe_decide_wait(), None);
     }
 
     #[test]
