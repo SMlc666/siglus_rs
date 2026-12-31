@@ -3142,9 +3142,9 @@ pub(crate) fn reinit_wipe_next_stage(ctx: &mut CommandContext, form_id: u32) {
 
     // Standalone RECT/STRING/NUMBER/WEATHER/MOVIE copies share one stage-local
     // storage layer.  All logical owners above have been reset, so the whole
-    // NEXT layer can be cleared and reused without retaining stale sprites.
+    // NEXT layer can be cleared and shrunk without retaining stale sprites.
     if let Some(&layer_id) = st.rect_layers.get(&NEXT_STAGE) {
-        ctx.layers.clear_layer(layer_id);
+        ctx.layers.reset_layer(layer_id);
     }
 
     st.clear_embedded_object_slots_for_stage(NEXT_STAGE);
@@ -4874,6 +4874,7 @@ fn object_clear_backend(
             {
                 spr.visible = false;
                 spr.image_id = None;
+                spr.emote_render = None;
             }
         }
         ObjectBackend::Number {

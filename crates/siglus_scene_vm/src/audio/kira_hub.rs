@@ -508,12 +508,19 @@ impl AudioHub {
     }
 
     pub fn set_track_volume_raw(&mut self, kind: TrackKind, volume_raw: u8) {
+        // An explicit script volume command can interrupt an in-flight fade
+        // even when its requested target already matches the stored base.
+        // Only the redundant periodic master updates below can be elided.
         *self.track_base_mut(kind) = volume_raw;
         self.apply_track_volume(kind);
     }
 
     pub fn set_track_master_volume_raw(&mut self, kind: TrackKind, volume_raw: u8) {
-        *self.track_master_mut(kind) = volume_raw;
+        let slot = self.track_master_mut(kind);
+        if *slot == volume_raw {
+            return;
+        }
+        *slot = volume_raw;
         self.apply_track_volume(kind);
     }
 
@@ -541,6 +548,41 @@ mod unified_host_output_tests {
             settings: Default::default(),
             slice: None,
         }
+    }
+
+    #[test]
+    fn explicit_same_target_volume_interrupts_fade_but_repeated_master_does_not() {
+        // The old explicit script setter applies the selected target with
+        // its default tween even if the target equals an in-flight fade.
+        // Periodic unchanged Syscom master volume must not cancel that fade.
+        let rate = 44_100;
+        let pair = || AudioHub::with_backend(rate, true, Arc::new(Mutex::new(None)));
+        let mut a = pair();
+        let mut b = pair();
+        let _playing_a = a.play_static(TrackKind::Se, generated_signal(rate)).unwrap();
+        let _playing_b = b.play_static(TrackKind::Se, generated_signal(rate)).unwrap();
+        let mut before_a = [[0.0; 2]; 128];
+        let mut before_b = [[0.0; 2]; 128];
+        a.render_host_pcm(&mut before_a).unwrap();
+        b.render_host_pcm(&mut before_b).unwrap();
+        assert_eq!(before_a, before_b);
+        assert!(before_a.iter().any(|p| p[0] > 0.0));
+        a.set_track_volume_raw_fade(TrackKind::Se, 0, 1000);
+        b.set_track_volume_raw_fade(TrackKind::Se, 0, 1000);
+        a.set_track_master_volume_raw(TrackKind::Se, 255);
+        a.render_host_pcm(&mut before_a).unwrap();
+        b.render_host_pcm(&mut before_b).unwrap();
+        assert_eq!(before_a, before_b, "unchanged periodic master cancelled fade");
+        a.set_track_volume_raw(TrackKind::Se, 0);
+        b.apply_track_volume(TrackKind::Se); // exact prior explicit setter behavior
+        let mut after_a = [[0.0; 2]; 1024];
+        let mut after_b = [[0.0; 2]; 1024];
+        a.render_host_pcm(&mut after_a).unwrap();
+        b.render_host_pcm(&mut after_b).unwrap();
+        let max_delta = after_a.iter().zip(after_b.iter()).map(|(x,y)| (x[0]-y[0]).abs().max((x[1]-y[1]).abs())).fold(0.0_f32,f32::max);
+        eprintln!("EXPLICIT_TRACK_TARGET_WITNESS max_pcm_delta={max_delta:.6}");
+        assert_eq!(max_delta, 0.0, "explicit unchanged target did not interrupt an active fade");
+        assert!(after_b[960..].iter().all(|p| p[0].abs()<0.00001 && p[1].abs()<0.00001));
     }
 
     #[test]
