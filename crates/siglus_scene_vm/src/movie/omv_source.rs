@@ -439,6 +439,60 @@ mod tests {
         assert_eq!(output.pull_f32(&mut samples, 2), 1024);
         assert!(samples.iter().all(|sample| *sample == 0.0));
 
+        // The upstream idle worker now waits for new frame requests. Run
+        // the actual detached source through its sleeping video worker,
+        // seek forward/backward, and retire the unpolled stream. The
+        // caller-owned provider must open exactly once and never be used
+        // from a worker. This deliberately uses the same authored fixture.
+        let wake_opens = Arc::new(AtomicUsize::new(0));
+        let wake_reads = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(AuthoredProvider {
+            path: path.clone(), grant: Grant::Detached,
+            owner: std::thread::current().id(),
+            opens: wake_opens.clone(), reads: wake_reads.clone(),
+        });
+        let state = game_fs::with_provider(provider, || {
+            super::super::spawn_omv_stream_state(path.clone())
+        }).unwrap();
+        let owner = state.source.clone();
+        let mut manager = super::super::MovieManager::new(path.parent().unwrap().to_owned());
+        manager.omv_streams.insert(path.clone(), state);
+        let settle = |state: &mut super::super::OmvStreamState, desired: usize| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                super::super::drain_omv_stream_state(&path, state, Some(desired), false, true).unwrap();
+                if state.frames.iter().any(|(index, _)| *index == desired)
+                    && state.decoded_frames >= desired + super::super::OMV_STREAM_DECODE_LEAD_FRAMES + 1 {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "actual OMV worker did not deliver requested frame {desired}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let state = manager.omv_streams.get_mut(&path).unwrap();
+        settle(state, 0);
+        let first_decoded = state.decoded_frames;
+        std::thread::sleep(Duration::from_millis(30));
+        super::super::drain_omv_stream_state(&path, state, Some(0), false, true).unwrap();
+        assert_eq!(state.decoded_frames, first_decoded, "idle stream ran beyond its lead");
+        for desired in [20, 2] {
+            state.request_frame.store(desired, Ordering::Release);
+            state.notify_worker();
+            settle(state, desired);
+        }
+        assert_eq!(wake_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(wake_reads.load(Ordering::SeqCst), 0);
+        for _ in 0..=super::super::MOVIE_STREAM_IDLE_FRAMES {
+            manager.evict_idle_streams();
+        }
+        assert!(!manager.omv_streams.contains_key(&path));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&owner) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(Arc::strong_count(&owner), 1, "idle OMV wake worker retained detached resource");
+        eprintln!("GENERATED_OMV_WAKE=PASS REQUESTS=0,20,2 IDLE_DROP=PASS DETACHED_OPENS=1 BULK_READS=0");
+
         let (legacy, legacy_opens, legacy_reads) = acquire(&path, Grant::Legacy);
         let legacy = legacy.unwrap();
         assert!(!legacy.has_detached_audio());
